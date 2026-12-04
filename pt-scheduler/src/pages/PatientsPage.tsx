@@ -14,7 +14,7 @@ import {
 } from "../api/sheets";
 import { patientDB, syncQueueDB } from "../db/operations";
 import { dedupeLocalPatients } from "../db/patientDedupe";
-import { Search, Phone, X, Plus, Navigation } from "lucide-react";
+import { Search, Phone, X, Plus, Navigation, LogOut, RotateCcw, Trash2 } from "lucide-react";
 import { startOfWeek, endOfWeek } from "date-fns";
 import type { Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
@@ -113,7 +113,20 @@ function formatCleanupStatusTime(value: string): string {
 }
 
 export function PatientsPage() {
-    const { patients, loadAll, search, loading, add } = usePatientStore();
+    const {
+        patients,
+        loadAll,
+        search,
+        loading,
+        add,
+        update,
+        discharge,
+        reactivate,
+        delete: deletePatient,
+    } = usePatientStore();
+    const [busyPatientId, setBusyPatientId] = useState<string | null>(null);
+    const [quickUndo, setQuickUndo] = useState<{ message: string; run: () => Promise<void> } | null>(null);
+    const quickMessageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const { spreadsheetId, refreshPendingCount } = useSyncStore();
     const [searchQuery, setSearchQuery] = useState("");
     const [activeTab, setActiveTab] = useState<PatientTab>("current");
@@ -151,6 +164,99 @@ export function PatientsPage() {
             return p.status === "discharged";
         })
         .sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+    useEffect(() => {
+        return () => {
+            if (quickMessageTimerRef.current) clearTimeout(quickMessageTimerRef.current);
+        };
+    }, []);
+
+    const showQuickMessage = (message: string, undo: (() => Promise<void>) | null = null) => {
+        if (quickMessageTimerRef.current) clearTimeout(quickMessageTimerRef.current);
+        setSaveWarning(null);
+        setSaveMessage(message);
+        // Tie the Undo to this exact message so it never shows beside another one.
+        setQuickUndo(undo ? { message, run: undo } : null);
+        quickMessageTimerRef.current = setTimeout(() => {
+            setSaveMessage(null);
+            setQuickUndo(null);
+            quickMessageTimerRef.current = null;
+        }, 6000);
+    };
+
+    const showQuickWarning = (message: string) => {
+        if (quickMessageTimerRef.current) clearTimeout(quickMessageTimerRef.current);
+        quickMessageTimerRef.current = null;
+        setSaveMessage(null);
+        setQuickUndo(null);
+        setSaveWarning(message);
+    };
+
+    // discharge()/reactivate() swallow errors into the store's `error` field.
+    const readStoreError = (): string | null => usePatientStore.getState().error;
+
+    const handleQuickDischarge = async (patient: Patient) => {
+        setBusyPatientId(patient.id);
+        const prevStatus = patient.status;
+        const prevForOtherPtAt = patient.forOtherPtAt;
+        try {
+            await discharge(patient.id);
+            const error = readStoreError();
+            if (error) {
+                showQuickWarning(`Couldn't discharge ${patient.fullName}: ${error}`);
+                return;
+            }
+            showQuickMessage(`Discharged ${patient.fullName}.`, async () => {
+                try {
+                    await update(
+                        patient.id,
+                        { status: prevStatus, forOtherPtAt: prevForOtherPtAt },
+                        { record: false }
+                    );
+                    showQuickMessage(`Restored ${patient.fullName}.`);
+                } catch (err) {
+                    showQuickWarning(
+                        `Couldn't undo discharge: ${err instanceof Error ? err.message : "unknown error"}`
+                    );
+                }
+            });
+        } finally {
+            setBusyPatientId(null);
+        }
+    };
+
+    const handleQuickReactivate = async (patient: Patient) => {
+        setBusyPatientId(patient.id);
+        try {
+            await reactivate(patient.id);
+            const error = readStoreError();
+            if (error) {
+                showQuickWarning(`Couldn't reactivate ${patient.fullName}: ${error}`);
+                return;
+            }
+            showQuickMessage(`Reactivated ${patient.fullName}.`);
+        } finally {
+            setBusyPatientId(null);
+        }
+    };
+
+    const handleQuickDelete = async (patient: Patient) => {
+        const confirmed = window.confirm(
+            `Are you sure you want to delete ${patient.fullName}? This cannot be undone.`
+        );
+        if (!confirmed) return;
+        setBusyPatientId(patient.id);
+        try {
+            await deletePatient(patient.id);
+            showQuickMessage(`Deleted ${patient.fullName}.`);
+        } catch (err) {
+            showQuickWarning(
+                `Couldn't delete ${patient.fullName}: ${err instanceof Error ? err.message : "unknown error"}`
+            );
+        } finally {
+            setBusyPatientId(null);
+        }
+    };
 
     const handleOpenAdd = () => {
         setFormData(emptyForm);
@@ -572,8 +678,21 @@ export function PatientsPage() {
                 </Card>
 
                 {saveMessage && (
-                    <div className="rounded border border-green-600 dark:border-green-400 bg-green-50 dark:bg-green-950 p-3 text-sm text-green-700 dark:text-green-300">
-                        {saveMessage}
+                    <div className="flex items-center justify-between gap-3 rounded border border-green-600 dark:border-green-400 bg-green-50 dark:bg-green-950 p-3 text-sm text-green-700 dark:text-green-300">
+                        <span>{saveMessage}</span>
+                        {quickUndo && quickUndo.message === saveMessage && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    const undo = quickUndo.run;
+                                    setQuickUndo(null);
+                                    void undo();
+                                }}
+                                className="shrink-0 font-semibold underline"
+                            >
+                                Undo
+                            </button>
+                        )}
                     </div>
                 )}
                 {saveWarning && (
@@ -602,7 +721,7 @@ export function PatientsPage() {
                                     subtitle={patient.facilityName ? `${patient.facilityName} — ${patient.address || "No address"}` : patient.address || "No address"}
                                 />
                             </Link>
-                            <div className="flex items-center gap-3 mt-2">
+                            <div className="flex flex-wrap items-center gap-3 mt-2">
                                 {patient.phoneNumbers[0]?.number && (
                                     <a
                                         href={buildPhoneHref(patient.phoneNumbers[0].number) ?? "#"}
@@ -627,6 +746,40 @@ export function PatientsPage() {
                                         Directions
                                     </a>
                                 )}
+                                <div className="ml-auto flex items-center gap-2">
+                                    {patient.status === "discharged" ? (
+                                        <Button
+                                            variant="secondary"
+                                            size="sm"
+                                            onClick={() => void handleQuickReactivate(patient)}
+                                            disabled={busyPatientId === patient.id}
+                                            aria-label={`Reactivate ${patient.fullName}`}
+                                        >
+                                            <RotateCcw className="w-4 h-4 mr-1" />
+                                            Reactivate
+                                        </Button>
+                                    ) : (
+                                        <Button
+                                            variant="secondary"
+                                            size="sm"
+                                            onClick={() => void handleQuickDischarge(patient)}
+                                            disabled={busyPatientId === patient.id}
+                                            aria-label={`Discharge ${patient.fullName}`}
+                                        >
+                                            <LogOut className="w-4 h-4 mr-1" />
+                                            Discharge
+                                        </Button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => void handleQuickDelete(patient)}
+                                        disabled={busyPatientId === patient.id}
+                                        className="w-9 h-9 flex items-center justify-center rounded-full text-red-600 dark:text-red-400 hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                                        aria-label={`Delete ${patient.fullName}`}
+                                    >
+                                        <Trash2 className="w-4 h-4" />
+                                    </button>
+                                </div>
                             </div>
                         </Card>
                     ))

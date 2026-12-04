@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen, act } from "@testing-library/react";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, screen, act, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { BrowserRouter } from "react-router-dom";
 // Read as text (not imported as a module) so the guard below can assert on the
 // source without pulling SchedulePage's heavy dependency graph into this suite.
@@ -10,7 +10,7 @@ import schedulePageSource from "./SchedulePage.tsx?raw";
 // loop forever and exhaust the heap.
 const { patientStoreState, syncStoreState, appointmentStoreState, themeStoreState } = vi.hoisted(() => ({
     patientStoreState: {
-        patients: [],
+        patients: [] as unknown[],
         loadAll: vi.fn().mockResolvedValue(undefined),
         loading: false,
         search: vi.fn(),
@@ -18,6 +18,8 @@ const { patientStoreState, syncStoreState, appointmentStoreState, themeStoreStat
         add: vi.fn().mockResolvedValue(undefined),
         discharge: vi.fn().mockResolvedValue(undefined),
         reactivate: vi.fn().mockResolvedValue(undefined),
+        update: vi.fn().mockResolvedValue(undefined),
+        delete: vi.fn().mockResolvedValue(undefined),
         clearError: vi.fn(),
         searchQuery: "",
         error: null,
@@ -40,7 +42,7 @@ const { patientStoreState, syncStoreState, appointmentStoreState, themeStoreStat
 }));
 
 vi.mock("../stores", () => ({
-    usePatientStore: () => patientStoreState,
+    usePatientStore: Object.assign(() => patientStoreState, { getState: () => patientStoreState }),
     useSyncStore: () => syncStoreState,
     useAppointmentStore: () => appointmentStoreState,
     useThemeStore: () => themeStoreState,
@@ -53,6 +55,7 @@ vi.mock("../api/ocr", () => ({
 
 // Import pages after mocking
 import { ScanPage } from "./ScanPage";
+import { PatientsPage } from "./PatientsPage";
 import { SettingsPage } from "./SettingsPage";
 import { UndoSurface } from "../components/ui/UndoDeleteToast";
 import { useUndoStore, recordUndo } from "../stores/undoStore";
@@ -119,5 +122,70 @@ describe("undo surface re-render isolation", () => {
         expect(siblingRenders).toBe(before);
 
         useUndoStore.getState().clearHistory();
+    });
+});
+
+describe("PatientsPage quick card actions", () => {
+    const makePatient = (status: string) => ({
+        id: "p1",
+        fullName: "Jane Doe",
+        nicknames: [],
+        phoneNumbers: [],
+        address: "",
+        status,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+    });
+
+    const renderPage = () => render(<BrowserRouter><PatientsPage /></BrowserRouter>);
+
+    afterEach(() => {
+        cleanup();
+        patientStoreState.patients = [];
+        vi.restoreAllMocks();
+        patientStoreState.discharge.mockClear();
+        patientStoreState.reactivate.mockClear();
+        patientStoreState.delete.mockClear();
+        patientStoreState.update.mockClear();
+    });
+
+    it("Discharge button discharges without opening the patient", async () => {
+        patientStoreState.patients = [makePatient("active")];
+        renderPage();
+        const startPath = window.location.pathname;
+        fireEvent.click(screen.getByRole("button", { name: "Discharge Jane Doe" }));
+        await waitFor(() => expect(patientStoreState.discharge).toHaveBeenCalledWith("p1"));
+        expect(window.location.pathname).toBe(startPath);
+        expect(await screen.findByText("Discharged Jane Doe.")).toBeDefined();
+        fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+        await waitFor(() =>
+            expect(patientStoreState.update).toHaveBeenCalledWith(
+                "p1",
+                { status: "active", forOtherPtAt: undefined },
+                { record: false }
+            )
+        );
+    });
+
+    it("Delete button deletes only after confirm", async () => {
+        patientStoreState.patients = [makePatient("active")];
+        const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+        renderPage();
+        fireEvent.click(screen.getByRole("button", { name: "Delete Jane Doe" }));
+        expect(confirmSpy).toHaveBeenCalled();
+        expect(patientStoreState.delete).not.toHaveBeenCalled();
+
+        confirmSpy.mockReturnValue(true);
+        fireEvent.click(screen.getByRole("button", { name: "Delete Jane Doe" }));
+        await waitFor(() => expect(patientStoreState.delete).toHaveBeenCalledWith("p1"));
+    });
+
+    it("Discharged tab shows Reactivate instead of Discharge", async () => {
+        patientStoreState.patients = [makePatient("discharged")];
+        renderPage();
+        fireEvent.click(screen.getByRole("button", { name: /^Discharged/ }));
+        fireEvent.click(await screen.findByRole("button", { name: "Reactivate Jane Doe" }));
+        await waitFor(() => expect(patientStoreState.reactivate).toHaveBeenCalledWith("p1"));
+        expect(screen.queryByRole("button", { name: "Discharge Jane Doe" })).toBeNull();
     });
 });
