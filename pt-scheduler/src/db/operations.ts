@@ -1,10 +1,13 @@
 import { v4 as uuidv4 } from "uuid";
 import { db } from "./schema";
 import type { CachedGeocode } from "./schema";
+import { QUICK_NOTE_ID } from "../types";
 import type {
     Patient,
     Appointment,
     DayNote,
+    QuickNote,
+    SyncEntity,
     SyncQueueItem,
     PatientStatus,
     SyncStatus,
@@ -357,6 +360,29 @@ export const dayNoteDB = {
 };
 
 // =============================================================================
+// Quick Note Operations (single shared sidebar scratchpad)
+// =============================================================================
+
+export const quickNoteDB = {
+    /** Get the shared quick note, if one has been saved */
+    async get(): Promise<QuickNote | undefined> {
+        return db.quickNotes.get(QUICK_NOTE_ID);
+    },
+
+    /** Save new text, stamping updatedAt with now */
+    async save(text: string): Promise<QuickNote> {
+        const note: QuickNote = { id: QUICK_NOTE_ID, text, updatedAt: new Date() };
+        await db.quickNotes.put(note);
+        return note;
+    },
+
+    /** Write a note as-is (keeps its updatedAt) — used when applying a pulled copy */
+    async put(note: QuickNote): Promise<void> {
+        await db.quickNotes.put({ ...note, id: QUICK_NOTE_ID });
+    },
+};
+
+// =============================================================================
 // Visit Type Operations
 // =============================================================================
 // Holds ONLY overrides of built-in types and user-created types. The built-in
@@ -427,6 +453,22 @@ export const syncQueueDB = {
             status: "pending",
         });
         return id as number;
+    },
+
+    /**
+     * Remove queued (pending or failed) items for one entity record. Used when a
+     * newer save supersedes them, so rapid edits don't pile up in the queue.
+     * Returns how many were removed.
+     */
+    async removeQueued(entity: SyncEntity, entityId: string): Promise<number> {
+        return db.syncQueue
+            .filter(
+                (item) =>
+                    item.entity === entity &&
+                    item.data.entityId === entityId &&
+                    (item.status === "pending" || item.status === "failed")
+            )
+            .delete();
     },
 
     /** Get all pending items ready for processing */

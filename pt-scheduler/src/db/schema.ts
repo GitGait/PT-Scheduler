@@ -8,6 +8,7 @@ import {
     type DayNote,
     type VisitType,
     type VisitTypeDef,
+    type QuickNote,
 } from "../types";
 
 // Route cache for storing optimized route results
@@ -43,6 +44,7 @@ export class PTSchedulerDB extends Dexie {
     routeCache!: EntityTable<RouteCache, "id">;
     dayNotes!: EntityTable<DayNote, "id">;
     geocodeCache!: EntityTable<CachedGeocode, "addressKey">;
+    quickNotes!: EntityTable<QuickNote, "id">;
     visitTypes!: EntityTable<VisitTypeDef, "code">;
 
     constructor() {
@@ -240,6 +242,23 @@ export class PTSchedulerDB extends Dexie {
             distanceCache: null,
             geocodeCache: "&addressKey",
             visitTypes: "code",
+        });
+
+        // Version 14: Add quickNotes table — a single shared sidebar scratchpad
+        // record (id = QUICK_NOTE_ID), synced to the "Quick Notes" sheet tab.
+        // New empty table, no upgrade needed.
+        this.version(14).stores({
+            patients: "id, fullName, status",
+            appointments: "id, patientId, date, status, syncStatus, visitType",
+            recurringBlocks: "id, patientId, dayOfWeek",
+            calendarEvents: "id, appointmentId, googleEventId",
+            syncQueue: "++id, timestamp, status, nextRetryAt",
+            routeCache: "id, date, expiresAt",
+            dayNotes: "id, date",
+            distanceCache: null,
+            geocodeCache: "&addressKey",
+            visitTypes: "code",
+            quickNotes: "id",
         });
     }
 }

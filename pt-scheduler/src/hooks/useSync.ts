@@ -15,6 +15,8 @@ import {
     fetchVisitTypesFromSheet,
     upsertVisitTypeToSheet,
     deleteVisitTypesFromSheetByCodes,
+    fetchQuickNoteFromSheet,
+    upsertQuickNoteToSheet,
 } from "../api/sheets";
 import { toLocalIsoDate, toLocalTime } from "../utils/scheduling";
 import {
@@ -25,7 +27,7 @@ import {
 } from "../api/calendar";
 import { db } from "../db/schema";
 import { reconcilePatientsFromSheetSnapshot } from "../db/patientSheetSync";
-import { reconcileDayNotesFromSheetSnapshot } from "../db/dayNoteSheetSync";
+import { reconcileDayNotesFromSheetSnapshot, reconcileQuickNoteFromSheet } from "../db/dayNoteSheetSync";
 import { reconcileVisitTypesFromSheetSnapshot } from "../db/visitTypeSheetSync";
 import { useVisitTypeStore } from "../stores/visitTypeStore";
 import { syncQueueDB, getDeletedPatientIds, getDeletedAppointmentIds, cleanExpiredDeletedAppointmentIds } from "../db/operations";
@@ -65,6 +67,7 @@ export interface SyncConfig {
 const APPOINTMENTS_SYNCED_EVENT = "pt-scheduler:appointments-synced";
 const DAY_NOTES_SYNCED_EVENT = "pt-scheduler:day-notes-synced";
 export const VISIT_TYPES_SYNCED_EVENT = "pt-scheduler:visit-types-synced";
+export const QUICK_NOTE_SYNCED_EVENT = "pt-scheduler:quick-note-synced";
 export const REQUEST_SYNC_EVENT = "pt-scheduler:request-sync";
 const LAST_SHEETS_SYNC_KEY_PREFIX = "ptScheduler.lastSheetsAutoSync.";
 const LAST_APPOINTMENT_BACKFILL_KEY_PREFIX = "ptScheduler.lastCalendarBackfill.";
@@ -112,6 +115,26 @@ export function useSync(config: SyncConfig | null) {
             }
         } catch (err) {
             console.error("Day note sync failed:", err);
+        }
+    }, [config?.spreadsheetId]);
+
+    /**
+     * Sync the shared sidebar quick note from Google Sheets (last-write-wins).
+     * `null` means the tab/row doesn't exist yet — leave the local note alone.
+     */
+    const syncQuickNoteFromSheets = useCallback(async () => {
+        if (!config?.spreadsheetId || !isSignedIn()) return;
+        try {
+            const remote = await fetchQuickNoteFromSheet(config.spreadsheetId);
+            if (remote === null) {
+                return;
+            }
+            const changed = await reconcileQuickNoteFromSheet(remote);
+            if (changed && typeof window !== "undefined") {
+                window.dispatchEvent(new Event(QUICK_NOTE_SYNCED_EVENT));
+            }
+        } catch (err) {
+            console.error("Quick note sync failed:", err);
         }
     }, [config?.spreadsheetId]);
 
@@ -592,6 +615,7 @@ export function useSync(config: SyncConfig | null) {
                 await backfillLocalAppointmentsToCalendar();
                 await syncPatientsFromSheets();
                 await syncDayNotesFromSheets();
+                await syncQuickNoteFromSheets();
                 await syncVisitTypesFromSheets();
                 await syncAppointmentsFromCalendar(pushedIds);
             } finally {
@@ -619,6 +643,7 @@ export function useSync(config: SyncConfig | null) {
 
                 await syncPatientsFromSheets(options?.force ? { force: true } : undefined);
                 await syncDayNotesFromSheets();
+                await syncQuickNoteFromSheets();
                 await syncVisitTypesFromSheets();
                 await syncAppointmentsFromCalendar(pushedIds);
             } finally {
@@ -663,6 +688,7 @@ export function useSync(config: SyncConfig | null) {
         backfillLocalAppointmentsToCalendar,
         syncPatientsFromSheets,
         syncDayNotesFromSheets,
+        syncQuickNoteFromSheets,
         syncVisitTypesFromSheets,
         syncAppointmentsFromCalendar,
         processQueue,
@@ -968,6 +994,19 @@ async function processSyncItem(item: SyncQueueItem, config: SyncConfig): Promise
                 }
             } else if (action === "delete" && entityId) {
                 await deleteVisitTypesFromSheetByCodes(config.spreadsheetId, [entityId]);
+            }
+            break;
+        }
+
+        case "quickNote": {
+            if (!config.spreadsheetId) {
+                throw new Error("Spreadsheet ID not configured");
+            }
+            if ((action === "create" || action === "update") && entityId) {
+                const note = await db.quickNotes.get(entityId);
+                if (note) {
+                    await upsertQuickNoteToSheet(config.spreadsheetId, note);
+                }
             }
             break;
         }

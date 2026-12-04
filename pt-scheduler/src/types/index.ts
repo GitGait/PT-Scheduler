@@ -128,11 +128,23 @@ export interface DayNote {
 }
 
 // =============================================================================
+// Quick Notes (sidebar scratchpad, one shared record)
+// =============================================================================
+
+export const QUICK_NOTE_ID = "default";
+
+export interface QuickNote {
+  id: string;       // always QUICK_NOTE_ID
+  text: string;     // free-text content
+  updatedAt: Date;  // last-write-wins timestamp
+}
+
+// =============================================================================
 // Sync Queue Types
 // =============================================================================
 
 export type SyncAction = "create" | "update" | "delete";
-export type SyncEntity = "appointment" | "calendarEvent" | "patient" | "dayNote" | "visitType";
+export type SyncEntity = "appointment" | "calendarEvent" | "patient" | "dayNote" | "visitType" | "quickNote";
 export type SyncQueueStatus =
   | "pending"
   | "processing"
@@ -163,12 +175,18 @@ export interface SyncQueueDataVisitType {
   entityId: string;
 }
 
+/** `entityId` is always QUICK_NOTE_ID. */
+export interface SyncQueueDataQuickNote {
+  entityId: string;
+}
+
 export type SyncQueueData =
   | SyncQueueDataAppointment
   | SyncQueueDataPatient
   | SyncQueueDataCalendarEvent
   | SyncQueueDataDayNote
-  | SyncQueueDataVisitType;
+  | SyncQueueDataVisitType
+  | SyncQueueDataQuickNote;
 
 interface SyncQueueItemBase {
   id?: number;
@@ -187,4 +205,5 @@ export type SyncQueueItem = SyncQueueItemBase & (
   | { entity: "calendarEvent"; data: SyncQueueDataCalendarEvent }
   | { entity: "dayNote"; data: SyncQueueDataDayNote }
   | { entity: "visitType"; data: SyncQueueDataVisitType }
+  | { entity: "quickNote"; data: SyncQueueDataQuickNote }
 );

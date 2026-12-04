@@ -4,7 +4,8 @@
 
 import { getAccessToken } from "./auth";
 import { fetchWithTimeout } from "./request";
-import type { Patient, DayNote, DayNoteColor, VisitTypeDef } from "../types";
+import type { Patient, DayNote, DayNoteColor, VisitTypeDef, QuickNote } from "../types";
+import { QUICK_NOTE_ID } from "../types";
 import { BUILT_IN_VISIT_TYPE_CODES } from "../types";
 import { sheetValuesSchema, spreadsheetMetadataSchema, parseWithSchema } from "../utils/validation";
 import type { SpreadsheetMetadata } from "../utils/validation";
@@ -1445,4 +1446,94 @@ export async function deleteVisitTypesFromSheetByCodes(
 
     await deletePatientSheetRows(spreadsheetId, token, VISIT_TYPES_SHEET_TITLE, rowIndicesToDelete);
     return rowIndicesToDelete.length;
+}
+
+// =============================================================================
+// Quick Notes Sheet Sync
+// =============================================================================
+// One fixed row: A1:C1 = header, A2:C2 = the shared sidebar note. Written with
+// valueInputOption=RAW so codes like "0123" keep their leading zero and text
+// starting with "=" is never evaluated as a formula.
+
+export const QUICK_NOTES_SHEET_TITLE = "Quick Notes";
+const QUICK_NOTES_HEADERS = ["id", "text", "updatedAt"];
+const QUICK_NOTES_RANGE = `${QUICK_NOTES_SHEET_TITLE}!A1:C2`;
+
+/**
+ * Fetch the shared quick note from the "Quick Notes" tab.
+ * Returns `null` when the tab or its data row is missing or unparseable, so the
+ * caller leaves the local note alone. One API call per pull.
+ */
+export async function fetchQuickNoteFromSheet(spreadsheetId: string): Promise<QuickNote | null> {
+    const token = await getAccessToken();
+    if (!token) {
+        throw new Error("Not authenticated");
+    }
+
+    const url = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(QUICK_NOTES_RANGE)}`;
+    const response = await fetchWithTimeout(url, {
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+        // 400 = range refers to a tab that doesn't exist yet
+        if (response.status === 400 || response.status === 404) {
+            return null;
+        }
+        const fallback = `Sheets API error (${response.status})`;
+        throw new Error(await getSheetsErrorMessage(response, fallback));
+    }
+
+    const raw = await response.json();
+    const payload = parseWithSchema(sheetValuesSchema, raw, "Sheets values response");
+    const row = payload.values?.[1];
+    if (!row) {
+        return null;
+    }
+    const updatedAt = new Date(row[2] ?? "");
+    if (Number.isNaN(updatedAt.getTime())) {
+        return null;
+    }
+    return { id: QUICK_NOTE_ID, text: row[1] ?? "", updatedAt };
+}
+
+async function putQuickNoteRange(
+    spreadsheetId: string,
+    token: string,
+    note: QuickNote
+): Promise<Response> {
+    const url = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(QUICK_NOTES_RANGE)}?valueInputOption=RAW`;
+    return fetchWithTimeout(url, {
+        method: "PUT",
+        headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            range: QUICK_NOTES_RANGE,
+            majorDimension: "ROWS",
+            values: [QUICK_NOTES_HEADERS, [QUICK_NOTE_ID, note.text, note.updatedAt.toISOString()]],
+        }),
+    });
+}
+
+/**
+ * Write the shared quick note (header + data row) to the "Quick Notes" tab.
+ * Creates the tab on first write.
+ */
+export async function upsertQuickNoteToSheet(spreadsheetId: string, note: QuickNote): Promise<void> {
+    const token = await getAccessToken();
+    if (!token) {
+        throw new Error("Not authenticated");
+    }
+
+    let response = await putQuickNoteRange(spreadsheetId, token, note);
+    if (response.status === 400) {
+        // Most likely the tab doesn't exist yet — create it and retry once.
+        await getSheetIdByTitle(spreadsheetId, token, QUICK_NOTES_SHEET_TITLE, true);
+        response = await putQuickNoteRange(spreadsheetId, token, note);
+    }
+    if (!response.ok) {
+        const fallback = `Sheets API error (${response.status})`;
+        throw new Error(await getSheetsErrorMessage(response, fallback));
+    }
 }

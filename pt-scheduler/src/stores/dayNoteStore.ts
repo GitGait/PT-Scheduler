@@ -1,12 +1,15 @@
 import { create } from "zustand";
-import type { DayNote, SyncAction } from "../types";
-import { dayNoteDB, syncQueueDB } from "../db/operations";
+import type { DayNote, QuickNote, SyncAction } from "../types";
+import { QUICK_NOTE_ID } from "../types";
+import { dayNoteDB, quickNoteDB, syncQueueDB } from "../db/operations";
 import { useSyncStore } from "./syncStore";
 
 interface DayNoteState {
     notes: DayNote[];
     loading: boolean;
     error: string | null;
+    /** Shared sidebar scratchpad (null until loaded / never saved) */
+    quickNote: QuickNote | null;
 }
 
 interface DayNoteActions {
@@ -16,6 +19,8 @@ interface DayNoteActions {
     moveNote: (id: string, date: string, startMinutes: number) => Promise<void>;
     delete: (id: string) => Promise<void>;
     clearError: () => void;
+    loadQuickNote: () => Promise<QuickNote | null>;
+    saveQuickNote: (text: string) => Promise<void>;
 }
 
 function hasSheetsSyncConfigured(): boolean {
@@ -37,6 +42,7 @@ export const useDayNoteStore = create<DayNoteState & DayNoteActions>((set, get) 
     notes: [],
     loading: false,
     error: null,
+    quickNote: null,
 
     loadByRange: async (startDate: string, endDate: string) => {
         const isInitialLoad = get().notes.length === 0;
@@ -137,4 +143,34 @@ export const useDayNoteStore = create<DayNoteState & DayNoteActions>((set, get) 
     },
 
     clearError: () => set({ error: null }),
+
+    loadQuickNote: async () => {
+        try {
+            const note = (await quickNoteDB.get()) ?? null;
+            set({ quickNote: note });
+            return note;
+        } catch (err) {
+            set({ error: err instanceof Error ? err.message : "Failed to load quick notes" });
+            return get().quickNote;
+        }
+    },
+
+    saveQuickNote: async (text) => {
+        try {
+            const note = await quickNoteDB.save(text);
+            set({ quickNote: note });
+            if (!hasSheetsSyncConfigured()) return;
+            // Replace any older queued push — only the latest text matters,
+            // and the push reads the current record when it runs.
+            await syncQueueDB.removeQueued("quickNote", QUICK_NOTE_ID);
+            await syncQueueDB.add({
+                type: "update",
+                entity: "quickNote",
+                data: { entityId: QUICK_NOTE_ID },
+            });
+            await useSyncStore.getState().refreshPendingCount();
+        } catch (err) {
+            set({ error: err instanceof Error ? err.message : "Failed to save quick notes" });
+        }
+    },
 }));

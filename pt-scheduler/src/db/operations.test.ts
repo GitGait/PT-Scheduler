@@ -1,11 +1,14 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { db } from "./schema";
+import { reconcileQuickNoteFromSheet } from "./dayNoteSheetSync";
+import { QUICK_NOTE_ID } from "../types";
 import {
     patientDB,
     appointmentDB,
     syncQueueDB,
     geocodeCacheDB,
     visitTypeDB,
+    quickNoteDB,
     GEOCODE_TTL_MS,
     normalizeAddressKey,
 } from "./operations";
@@ -549,5 +552,84 @@ describe("normalizeAddressKey", () => {
 
     it("collapses internal whitespace", () => {
         expect(normalizeAddressKey("123  Main   St")).toBe("123 main st");
+    });
+});
+
+describe("quickNoteDB", () => {
+    beforeEach(async () => {
+        await db.quickNotes.clear();
+    });
+
+    it("returns undefined before anything is saved", async () => {
+        expect(await quickNoteDB.get()).toBeUndefined();
+    });
+
+    it("saves, overwrites, and advances updatedAt", async () => {
+        const first = await quickNoteDB.save("Door code 0123");
+        expect(first.id).toBe(QUICK_NOTE_ID);
+        await new Promise((r) => setTimeout(r, 5));
+        const second = await quickNoteDB.save("Door code 4567");
+        const stored = await quickNoteDB.get();
+        expect(stored?.text).toBe("Door code 4567");
+        expect(second.updatedAt.getTime()).toBeGreaterThan(first.updatedAt.getTime());
+        expect(await db.quickNotes.count()).toBe(1);
+    });
+});
+
+describe("syncQueueDB.removeQueued", () => {
+    beforeEach(async () => {
+        await db.syncQueue.clear();
+    });
+
+    it("removes only pending/failed items for the given entity and id", async () => {
+        const keepOther = await syncQueueDB.add({ type: "update", entity: "dayNote", data: { entityId: QUICK_NOTE_ID } });
+        await syncQueueDB.add({ type: "update", entity: "quickNote", data: { entityId: QUICK_NOTE_ID } });
+        const failed = await syncQueueDB.add({ type: "update", entity: "quickNote", data: { entityId: QUICK_NOTE_ID } });
+        await db.syncQueue.update(failed, { status: "failed" });
+        const synced = await syncQueueDB.add({ type: "update", entity: "quickNote", data: { entityId: QUICK_NOTE_ID } });
+        await db.syncQueue.update(synced, { status: "synced" });
+
+        const removed = await syncQueueDB.removeQueued("quickNote", QUICK_NOTE_ID);
+
+        expect(removed).toBe(2);
+        const remainingIds = (await db.syncQueue.toArray()).map((i) => i.id).sort();
+        expect(remainingIds).toEqual([keepOther, synced].sort());
+    });
+});
+
+describe("reconcileQuickNoteFromSheet", () => {
+    const at = (iso: string) => new Date(iso);
+
+    beforeEach(async () => {
+        await db.quickNotes.clear();
+        await db.syncQueue.clear();
+    });
+
+    it("inserts the remote note when there is no local note", async () => {
+        const changed = await reconcileQuickNoteFromSheet({ id: QUICK_NOTE_ID, text: "Remote", updatedAt: at("2026-12-01T10:00:00Z") });
+        expect(changed).toBe(true);
+        expect((await quickNoteDB.get())?.text).toBe("Remote");
+    });
+
+    it("applies a newer remote note", async () => {
+        await quickNoteDB.put({ id: QUICK_NOTE_ID, text: "Old", updatedAt: at("2026-12-01T10:00:00Z") });
+        const changed = await reconcileQuickNoteFromSheet({ id: QUICK_NOTE_ID, text: "New", updatedAt: at("2026-12-01T11:00:00Z") });
+        expect(changed).toBe(true);
+        expect((await quickNoteDB.get())?.text).toBe("New");
+    });
+
+    it("ignores an older or equal remote note", async () => {
+        await quickNoteDB.put({ id: QUICK_NOTE_ID, text: "Local", updatedAt: at("2026-12-01T11:00:00Z") });
+        expect(await reconcileQuickNoteFromSheet({ id: QUICK_NOTE_ID, text: "Older", updatedAt: at("2026-12-01T10:00:00Z") })).toBe(false);
+        expect(await reconcileQuickNoteFromSheet({ id: QUICK_NOTE_ID, text: "Same time", updatedAt: at("2026-12-01T11:00:00Z") })).toBe(false);
+        expect((await quickNoteDB.get())?.text).toBe("Local");
+    });
+
+    it("never overwrites while a local edit is still queued", async () => {
+        await quickNoteDB.put({ id: QUICK_NOTE_ID, text: "Unpushed", updatedAt: at("2026-12-01T10:00:00Z") });
+        await syncQueueDB.add({ type: "update", entity: "quickNote", data: { entityId: QUICK_NOTE_ID } });
+        const changed = await reconcileQuickNoteFromSheet({ id: QUICK_NOTE_ID, text: "Remote", updatedAt: at("2026-12-01T12:00:00Z") });
+        expect(changed).toBe(false);
+        expect((await quickNoteDB.get())?.text).toBe("Unpushed");
     });
 });

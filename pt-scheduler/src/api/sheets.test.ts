@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, beforeEach } from "vitest";
+
+vi.mock("./auth", () => ({ getAccessToken: vi.fn(async () => "test-token") }));
+vi.mock("./request", () => ({ fetchWithTimeout: vi.fn() }));
+
+import { fetchWithTimeout } from "./request";
 import {
     parseAlternateContactsField,
     serializeAlternateContactsField,
@@ -6,6 +11,8 @@ import {
     parseAdditionalPhonesField,
     parseVisitTypeRow,
     buildVisitTypeRowForHeaders,
+    fetchQuickNoteFromSheet,
+    upsertQuickNoteToSheet,
 } from "./sheets";
 import type { VisitTypeDef } from "../types";
 
@@ -182,5 +189,52 @@ describe("visit type sheet rows", () => {
     it("falls back to the default colour rather than storing a raw cell", () => {
         const parsed = parseVisitTypeRow(HEADERS, ["PT26", "Label", "red", "", "", "", ""]);
         expect(parsed?.bg).toBe("#b0bec5");
+    });
+});
+
+describe("quick notes sheet sync", () => {
+    const fetchMock = vi.mocked(fetchWithTimeout);
+    const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+    beforeEach(() => {
+        fetchMock.mockReset();
+    });
+
+    it("returns null when the Quick Notes tab is missing", async () => {
+        fetchMock.mockResolvedValueOnce(json({ error: { message: "Unable to parse range" } }, 400));
+        expect(await fetchQuickNoteFromSheet("sheet1")).toBeNull();
+    });
+
+    it("returns null when the data row is missing", async () => {
+        fetchMock.mockResolvedValueOnce(json({ values: [["id", "text", "updatedAt"]] }));
+        expect(await fetchQuickNoteFromSheet("sheet1")).toBeNull();
+    });
+
+    it("parses the data row", async () => {
+        fetchMock.mockResolvedValueOnce(
+            json({ values: [["id", "text", "updatedAt"], ["default", "Gate 0123", "2026-12-04T15:00:00.000Z"]] })
+        );
+        const note = await fetchQuickNoteFromSheet("sheet1");
+        expect(note).toEqual({ id: "default", text: "Gate 0123", updatedAt: new Date("2026-12-04T15:00:00.000Z") });
+    });
+
+    it("writes header + row with valueInputOption=RAW in one PUT", async () => {
+        fetchMock.mockResolvedValueOnce(json({}));
+        await upsertQuickNoteToSheet("sheet1", {
+            id: "default",
+            text: "0123",
+            updatedAt: new Date("2026-12-04T15:00:00.000Z"),
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(String(url)).toContain(encodeURIComponent("Quick Notes!A1:C2"));
+        expect(String(url)).toContain("valueInputOption=RAW");
+        expect(init?.method).toBe("PUT");
+        const body = JSON.parse(String(init?.body)) as { values: string[][] };
+        expect(body.values).toEqual([
+            ["id", "text", "updatedAt"],
+            ["default", "0123", "2026-12-04T15:00:00.000Z"],
+        ]);
     });
 });

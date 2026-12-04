@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, ChevronDown, PauseCircle } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, ChevronDown, PauseCircle, StickyNote } from "lucide-react";
 import {
   format,
   startOfMonth,
@@ -13,7 +13,8 @@ import {
   isSameDay,
   isToday,
 } from "date-fns";
-import { useScheduleStore, useAppointmentStore, usePatientStore } from "../../stores";
+import { useScheduleStore, useAppointmentStore, usePatientStore, useDayNoteStore } from "../../stores";
+import { QUICK_NOTE_SYNCED_EVENT } from "../../hooks/useSync";
 import { listCalendars } from "../../api/calendar";
 import { isSignedIn } from "../../api/auth";
 import { isPersonalEvent, getPersonalCategoryLabel } from "../../utils/personalEventColors";
@@ -219,6 +220,10 @@ export function Sidebar({
             )}
           </div>
         )}
+
+        {/* Quick Notes (door codes, names, etc.) — synced via Sheets */}
+        <QuickNotesSection />
+
         {/* On Hold Section */}
         {onHoldAppointments.length > 0 && (
           <div>
@@ -259,6 +264,114 @@ export function Sidebar({
         )}
       </div>
     </aside>
+  );
+}
+
+const QUICK_NOTES_OPEN_KEY = "ptScheduler.quickNotesOpen";
+const QUICK_NOTES_SAVE_DELAY_MS = 800;
+
+function QuickNotesSection() {
+  const { loadQuickNote, saveQuickNote } = useDayNoteStore();
+  const [open, setOpen] = useState(() => localStorage.getItem(QUICK_NOTES_OPEN_KEY) !== "false");
+  const [draft, setDraft] = useState("");
+  const [status, setStatus] = useState<"idle" | "saving" | "saved">("idle");
+  const savedTextRef = useRef("");
+  const draftRef = useRef("");
+  const focusedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  const flush = useCallback(async () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const text = draftRef.current;
+    if (text === savedTextRef.current) return;
+    savedTextRef.current = text;
+    setStatus("saving");
+    await saveQuickNote(text);
+    setStatus("saved");
+  }, [saveQuickNote]);
+
+  // Load on mount, and refresh when a sync pulls a newer note — but never
+  // replace text the user is typing or hasn't saved yet.
+  useEffect(() => {
+    const applyLatest = async () => {
+      const note = await loadQuickNote();
+      const isDirty = draftRef.current !== savedTextRef.current;
+      if (focusedRef.current || isDirty) return;
+      const text = note?.text ?? "";
+      savedTextRef.current = text;
+      draftRef.current = text;
+      setDraft(text);
+    };
+    void applyLatest();
+    window.addEventListener(QUICK_NOTE_SYNCED_EVENT, applyLatest);
+    return () => window.removeEventListener(QUICK_NOTE_SYNCED_EVENT, applyLatest);
+  }, [loadQuickNote]);
+
+  // Save immediately when the page is hidden/closed or this unmounts.
+  useEffect(() => {
+    const handleHide = () => void flush();
+    const handleVisibility = () => {
+      if (document.hidden) void flush();
+    };
+    window.addEventListener("pagehide", handleHide);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("pagehide", handleHide);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      void flush();
+    };
+  }, [flush]);
+
+  const handleChange = (text: string) => {
+    draftRef.current = text;
+    setDraft(text);
+    setStatus("idle");
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => void flush(), QUICK_NOTES_SAVE_DELAY_MS);
+  };
+
+  const toggleOpen = () => {
+    const next = !open;
+    setOpen(next);
+    localStorage.setItem(QUICK_NOTES_OPEN_KEY, String(next));
+  };
+
+  return (
+    <div>
+      <button
+        onClick={toggleOpen}
+        className="flex items-center gap-2 w-full text-left py-2 text-sm font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] rounded px-2 -mx-2"
+      >
+        <ChevronDown className={`w-4 h-4 transition-transform ${open ? "" : "-rotate-90"}`} />
+        <StickyNote className="w-4 h-4 text-[var(--color-text-secondary)]" />
+        <span>Quick notes</span>
+        {status !== "idle" && (
+          <span className="ml-auto text-xs font-normal text-[var(--color-text-secondary)]">
+            {status === "saving" ? "Saving…" : "Saved"}
+          </span>
+        )}
+      </button>
+      {open && (
+        <textarea
+          aria-label="Quick notes"
+          value={draft}
+          onChange={(e) => handleChange(e.target.value)}
+          onFocus={() => {
+            focusedRef.current = true;
+          }}
+          onBlur={() => {
+            focusedRef.current = false;
+            void flush();
+          }}
+          maxLength={5000}
+          placeholder="Door codes, names to remember…"
+          className="mt-1 w-full min-h-[120px] resize-y rounded border border-[var(--color-border)] bg-[var(--color-surface)] p-2 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--color-primary)]"
+        />
+      )}
+    </div>
   );
 }
 

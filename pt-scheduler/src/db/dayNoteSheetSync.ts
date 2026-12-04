@@ -1,5 +1,7 @@
 import { db } from "./schema";
-import type { DayNote, SyncQueueItem } from "../types";
+import { quickNoteDB } from "./operations";
+import { QUICK_NOTE_ID } from "../types";
+import type { DayNote, QuickNote, SyncQueueItem } from "../types";
 
 const SHEET_DAYNOTE_IDS_KEY_PREFIX = "ptScheduler.sheetDayNoteIds.";
 
@@ -118,4 +120,37 @@ async function getPendingDayNoteSyncIds(): Promise<Set<string>> {
 
 function getEntityId(item: SyncQueueItem): string {
     return item.data.entityId;
+}
+
+/**
+ * Apply the quick note pulled from the "Quick Notes" sheet tab.
+ * Last-write-wins on updatedAt, but never while a local edit is still queued
+ * (pending or failed) — that edit will be pushed and win anyway.
+ * Returns true when the local note changed.
+ */
+export async function reconcileQuickNoteFromSheet(remote: QuickNote): Promise<boolean> {
+    const hasQueuedEdit = await db.syncQueue
+        .filter(
+            (item) =>
+                item.entity === "quickNote" &&
+                item.data.entityId === QUICK_NOTE_ID &&
+                item.status !== "synced"
+        )
+        .count();
+    if (hasQueuedEdit > 0) {
+        return false;
+    }
+
+    const local = await quickNoteDB.get();
+    if (local && local.updatedAt.getTime() >= remote.updatedAt.getTime()) {
+        return false;
+    }
+    if (local && local.text === remote.text) {
+        // Same text, just a newer stamp — adopt the stamp quietly.
+        await quickNoteDB.put(remote);
+        return false;
+    }
+
+    await quickNoteDB.put(remote);
+    return true;
 }
