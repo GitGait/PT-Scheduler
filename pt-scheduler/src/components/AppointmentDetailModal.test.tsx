@@ -50,6 +50,7 @@ interface Handlers {
     onSavePatient: Mock<(patientId: string, changes: Partial<Patient>) => Promise<void>>;
     onSyncToSheet: Mock<(patient: Patient) => Promise<void>>;
     onClose: Mock<() => void>;
+    onSaveAppointment: Mock<(appointmentId: string, changes: Partial<Appointment>) => Promise<void>>;
 }
 
 function renderModal(
@@ -59,6 +60,7 @@ function renderModal(
         onSavePatient: vi.fn().mockResolvedValue(undefined),
         onSyncToSheet: vi.fn().mockResolvedValue(undefined),
         onClose: vi.fn(),
+        onSaveAppointment: vi.fn().mockResolvedValue(undefined),
     };
     render(
         <AppointmentDetailModal
@@ -67,7 +69,7 @@ function renderModal(
             isOpen
             onClose={handlers.onClose}
             onSavePatient={handlers.onSavePatient}
-            onSaveAppointment={vi.fn().mockResolvedValue(undefined)}
+            onSaveAppointment={handlers.onSaveAppointment}
             onChipNote={vi.fn()}
             onPatientChipNote={vi.fn()}
             onSyncToSheet={handlers.onSyncToSheet}
@@ -177,5 +179,40 @@ describe("AppointmentDetailModal — chip preview caption", () => {
         renderModal({ patient: makePatient({ notes: "Created from scan import" }) });
 
         expect(screen.getByText("Nothing from this note will show on the chip.")).toBeDefined();
+    });
+});
+
+describe("AppointmentDetailModal — date, time and length", () => {
+    it("saves a changed date, start time and duration", async () => {
+        const { onSaveAppointment, onSavePatient } = renderModal();
+        fireEvent.change(screen.getByLabelText("Date"), { target: { value: "2026-08-12" } });
+        fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "13:30" } });
+        fireEvent.change(screen.getByLabelText("Duration"), { target: { value: "60" } });
+        save();
+        await waitFor(() =>
+            expect(onSaveAppointment).toHaveBeenCalledWith("a1", expect.objectContaining({
+                date: "2026-08-12",
+                startTime: "13:30",
+                duration: 60,
+            }))
+        );
+        expect(onSavePatient).not.toHaveBeenCalled();
+    });
+
+    it("rejects a start time off the quarter hour", async () => {
+        const { onSaveAppointment } = renderModal();
+        fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "13:20" } });
+        save();
+        expect(await screen.findByText(/quarter hour/i)).toBeTruthy();
+        expect(onSaveAppointment).not.toHaveBeenCalled();
+    });
+
+    it("keeps an imported off-quarter time saveable when it isn't changed", async () => {
+        const { onSaveAppointment } = renderModal({ appointment: makeAppointment({ startTime: "09:10" }) });
+        fireEvent.change(screen.getByLabelText("Duration"), { target: { value: "30" } });
+        save();
+        await waitFor(() =>
+            expect(onSaveAppointment).toHaveBeenCalledWith("a1", expect.objectContaining({ startTime: "09:10", duration: 30 }))
+        );
     });
 });

@@ -3,7 +3,15 @@ import { useAppointmentStore } from "../stores";
 import { useScheduleStore } from "../stores";
 import { db } from "../db/schema";
 import type { Appointment } from "../types";
-import { getHomeBase, orderByFarthestFromHome } from "../utils/scheduling";
+import {
+    DAY_END_MINUTES,
+    getHomeBase,
+    minutesToTimeString,
+    timeStringToMinutes,
+    todayIso,
+} from "../utils/scheduling";
+import { planOptimizedDay, type BlockedInterval, type OptimizePlan, type OptimizeVisit } from "../utils/optimizeDay";
+import type { ExternalCalendarEvent } from "../stores";
 import { isPersonalEvent } from "../utils/personalEventColors";
 import { beginUndoBatch, endUndoBatch, abortUndoBatch } from "../stores/undoStore";
 
@@ -19,7 +27,10 @@ interface WeekActionsResult {
     autoArrangeInProgressByDay: Record<string, boolean>;
     autoArrangeError: string | null;
     handleClearWeek: () => Promise<void>;
-    handleAutoArrangeDay: (date: string) => Promise<void>;
+    optimizePreview: { date: string; plan: OptimizePlan } | null;
+    prepareOptimizeDay: (date: string) => Promise<void>;
+    applyOptimizePreview: () => Promise<void>;
+    cancelOptimizePreview: () => void;
 }
 
 export function useWeekActions(
@@ -28,6 +39,7 @@ export function useWeekActions(
     homeCoordinates: { lat: number; lng: number } | null,
     resolvePatientCoordinatesForRouting: (id: string) => Promise<{ lat: number; lng: number } | null>,
     resetInteractionState: () => void,
+    externalEventsByDay: Record<string, ExternalCalendarEvent[]> = {},
 ): WeekActionsResult {
     const { update, delete: deleteAppointment, loadByRange } = useAppointmentStore();
     const { setSelectedDate } = useScheduleStore();
@@ -37,109 +49,114 @@ export function useWeekActions(
     const [weekActionError, setWeekActionError] = useState<string | null>(null);
     const [autoArrangeInProgressByDay, setAutoArrangeInProgressByDay] = useState<Record<string, boolean>>({});
     const [autoArrangeError, setAutoArrangeError] = useState<string | null>(null);
+    const [optimizePreview, setOptimizePreview] = useState<{ date: string; plan: OptimizePlan } | null>(null);
 
     const weekStart = weekDates[0];
     const weekEnd = weekDates[6];
 
-    const handleAutoArrangeDay = async (date: string) => {
-        const dayAppointments = (appointmentsByDay[date] ?? [])
-            .slice()
-            .sort((a, b) => a.startTime.localeCompare(b.startTime));
+    /** Works out the new times for a day without changing anything. */
+    const prepareOptimizeDay = async (date: string) => {
+        const dayAppointments = appointmentsByDay[date] ?? [];
+        const movableAppointments: Appointment[] = [];
+        const blocked: BlockedInterval[] = [];
+        const isToday = date === todayIso();
+        const now = new Date();
+        const nowMinutes = now.getHours() * 60 + now.getMinutes();
 
-        if (dayAppointments.length === 0) {
+        for (const appointment of dayAppointments) {
+            const start = timeStringToMinutes(appointment.startTime);
+            const alreadyStarted = isToday && start < nowMinutes;
+            const canMove =
+                !isPersonalEvent(appointment) &&
+                appointment.status === "scheduled" &&
+                !alreadyStarted;
+            if (canMove) {
+                movableAppointments.push(appointment);
+            } else if (appointment.status !== "cancelled" && appointment.status !== "no-show") {
+                blocked.push({ start, end: start + appointment.duration });
+            }
+        }
+        for (const event of externalEventsByDay[date] ?? []) {
+            // All-day events have a date with no time; they don't block hours.
+            if (!event.startDateTime.includes("T")) continue;
+            const s = new Date(event.startDateTime);
+            const e = new Date(event.endDateTime);
+            blocked.push({
+                start: s.getHours() * 60 + s.getMinutes(),
+                end: e.getHours() * 60 + e.getMinutes(),
+            });
+        }
+
+        if (movableAppointments.length < 2) {
+            setAutoArrangeError(
+                movableAppointments.length === 0
+                    ? "Nothing to optimize: no upcoming scheduled visits that day."
+                    : "Only one visit can move that day, so there's nothing to reorder."
+            );
+            setTimeout(() => setAutoArrangeError(null), 5000);
             return;
         }
 
         setAutoArrangeError(null);
-        setAutoArrangeInProgressByDay((current) => ({
-            ...current,
-            [date]: true,
-        }));
-
+        setAutoArrangeInProgressByDay((current) => ({ ...current, [date]: true }));
         try {
-            // Personal events stay pinned — only rearrange patient appointments
-            const patientAppointments = dayAppointments.filter((a) => !isPersonalEvent(a));
-
-            if (patientAppointments.length === 0) {
-                return;
-            }
-
-            // Start optimized routes at 9:00 AM
-            const OPTIMIZE_START_MINUTES = 9 * 60;
-
-            const withCoordinates: Array<{
-                appointment: Appointment;
-                lat: number;
-                lng: number;
-            }> = [];
-            const withoutCoordinates: Appointment[] = [];
-
-            for (const appointment of patientAppointments) {
-                const coords = await resolvePatientCoordinatesForRouting(appointment.patientId);
-                if (coords) {
-                    withCoordinates.push({
-                        appointment,
-                        lat: coords.lat,
-                        lng: coords.lng,
-                    });
-                } else {
-                    withoutCoordinates.push(appointment);
-                }
-            }
-
-            const homeBase = getHomeBase();
-            const optimizedWithCoordinates = orderByFarthestFromHome(
-                withCoordinates,
-                homeCoordinates ?? { lat: homeBase.lat, lng: homeBase.lng }
-            );
-
-            const orderedAppointments = [
-                ...optimizedWithCoordinates.map((item) => item.appointment),
-                ...withoutCoordinates,
-            ];
-
-            // One undo entry for the whole day, not one per appointment. The
-            // store's no-op suppression keeps an already-optimal day from
-            // producing an entry at all.
-            beginUndoBatch("auto-arrange", "Day auto-arranged");
-
-            // Start at the optimized route start time
-            let nextStartMinutes = OPTIMIZE_START_MINUTES;
-            for (const appointment of orderedAppointments) {
-                // Snap to 15-minute slots
-                const snappedMinutes = Math.round(nextStartMinutes / 15) * 15;
-                const hours = Math.floor(snappedMinutes / 60);
-                const mins = snappedMinutes % 60;
-                const nextStartTime = `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
-
-                // Always update to force the new time
-                await update(appointment.id, {
-                    date,
-                    startTime: nextStartTime,
+            const movable: OptimizeVisit[] = [];
+            for (const appointment of movableAppointments) {
+                movable.push({
+                    id: appointment.id,
+                    startTime: appointment.startTime,
+                    duration: appointment.duration,
+                    coords: await resolvePatientCoordinatesForRouting(appointment.patientId),
                 });
-
-                nextStartMinutes = snappedMinutes + appointment.duration;
             }
+            const homeBase = getHomeBase();
+            const plan = planOptimizedDay({
+                movable,
+                pinnedCount: dayAppointments.length - movable.length,
+                blocked,
+                home: homeCoordinates ?? { lat: homeBase.lat, lng: homeBase.lng },
+                notBeforeMinutes: isToday ? nowMinutes : undefined,
+                dayEndMinutes: DAY_END_MINUTES,
+            });
+            setOptimizePreview({ date, plan });
+        } catch (err) {
+            setAutoArrangeError(
+                err instanceof Error ? err.message : "Couldn't work out an optimized order for this day."
+            );
+            setTimeout(() => setAutoArrangeError(null), 5000);
+        } finally {
+            setAutoArrangeInProgressByDay((current) => ({ ...current, [date]: false }));
+        }
+    };
 
+    const cancelOptimizePreview = () => setOptimizePreview(null);
+
+    /** Writes the previewed times as one undo entry. */
+    const applyOptimizePreview = async () => {
+        if (!optimizePreview) return;
+        const { date, plan } = optimizePreview;
+        setOptimizePreview(null);
+        setAutoArrangeInProgressByDay((current) => ({ ...current, [date]: true }));
+        try {
+            // The store's no-op suppression keeps an already-optimal day from
+            // producing an undo entry at all.
+            beginUndoBatch("auto-arrange", "Day auto-arranged");
+            for (const move of plan.moves) {
+                if (move.newStartMinutes === move.oldStartMinutes) continue;
+                await update(move.id, { date, startTime: minutesToTimeString(move.newStartMinutes) });
+            }
             endUndoBatch();
-
-            // Reload appointments to ensure UI reflects the changes
             await loadByRange(weekStart, weekEnd);
             setSelectedDate(date);
             triggerSync();
         } catch (err) {
             abortUndoBatch();
             setAutoArrangeError(
-                err instanceof Error
-                    ? err.message
-                    : "Failed to auto arrange appointments for this day."
+                err instanceof Error ? err.message : "Failed to auto arrange appointments for this day."
             );
             setTimeout(() => setAutoArrangeError(null), 5000);
         } finally {
-            setAutoArrangeInProgressByDay((current) => ({
-                ...current,
-                [date]: false,
-            }));
+            setAutoArrangeInProgressByDay((current) => ({ ...current, [date]: false }));
         }
     };
 
@@ -224,6 +241,9 @@ export function useWeekActions(
         autoArrangeInProgressByDay,
         autoArrangeError,
         handleClearWeek,
-        handleAutoArrangeDay,
+        optimizePreview,
+        prepareOptimizeDay,
+        applyOptimizePreview,
+        cancelOptimizePreview,
     };
 }

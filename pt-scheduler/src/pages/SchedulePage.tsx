@@ -22,6 +22,8 @@ import { SlotActionMenu } from "../components/SlotActionMenu";
 import { DayNoteChip } from "../components/DayNoteChip";
 import { AddAppointmentModal } from "../components/AddAppointmentModal";
 import { DayMapModal } from "../components/DayMapModal";
+import { OptimizeDayModal } from "../components/OptimizeDayModal";
+import { layoutDayAppointments, overlapChipPosition } from "../components/appointments/overlapChipLayout";
 import { useLocationData } from "../hooks/useLocationData";
 import { useWeekActions } from "../hooks/useWeekActions";
 import { usePlacementSource } from "../hooks/usePlacementSource";
@@ -56,6 +58,8 @@ import {
     Car,
     Home,
     Building2,
+    Route,
+    AlertTriangle,
 } from "lucide-react";
 
 import {
@@ -121,6 +125,7 @@ export function SchedulePage() {
     const resizeLongPressTimerRef = useRef<number | null>(null);
     const resizeLongPressDataRef = useRef<{
         clientY: number;
+        clientX: number;
         appointment: Appointment;
         edge: "top" | "bottom";
     } | null>(null);
@@ -131,6 +136,8 @@ export function SchedulePage() {
         initialStartMinutes: number;
         initialDuration: number;
         initialEndMinutes: number;
+        /** Pinch-zoom scale when the resize began; finger pixels are divided by it. */
+        scale: number;
     } | null>(null);
     const resizeDraftRef = useRef<{ startMinutes: number; duration: number } | null>(null);
 
@@ -389,13 +396,17 @@ export function SchedulePage() {
         autoArrangeInProgressByDay,
         autoArrangeError,
         handleClearWeek,
-        handleAutoArrangeDay,
+        optimizePreview,
+        prepareOptimizeDay,
+        applyOptimizePreview,
+        cancelOptimizePreview,
     } = useWeekActions(
         weekDates,
         appointmentsByDay,
         homeCoordinates,
         resolvePatientCoordinatesForRouting,
         resetInteractionState,
+        externalEventsByDay,
     );
 
     const getPatient = useCallback(
@@ -1128,6 +1139,7 @@ export function SchedulePage() {
             initialStartMinutes,
             initialDuration,
             initialEndMinutes: initialStartMinutes + initialDuration,
+            scale: zoomScale || 1,
         };
         resizeDraftRef.current = {
             startMinutes: initialStartMinutes,
@@ -1135,7 +1147,10 @@ export function SchedulePage() {
         };
     };
 
-    const RESIZE_LONG_PRESS_DURATION_MS = 300;
+    // Long enough that a normal press-and-drag on a chip edge moves the visit
+    // instead of resizing it; small finger jitter doesn't cancel the hold.
+    const RESIZE_LONG_PRESS_DURATION_MS = 450;
+    const RESIZE_HOLD_MOVE_TOLERANCE_PX = 8;
 
     const handleResizeTouchStart = (
         event: TouchEvent<HTMLDivElement>,
@@ -1144,8 +1159,8 @@ export function SchedulePage() {
     ) => {
         event.stopPropagation();
         // Store clientY immediately to avoid stale event references
-        const clientY = event.touches[0].clientY;
-        resizeLongPressDataRef.current = { clientY, appointment, edge };
+        const { clientY, clientX } = event.touches[0];
+        resizeLongPressDataRef.current = { clientY, clientX, appointment, edge };
 
         if (resizeLongPressTimerRef.current) {
             window.clearTimeout(resizeLongPressTimerRef.current);
@@ -1157,8 +1172,21 @@ export function SchedulePage() {
                 // Start resize using the stored clientY value
                 handleResizeStart(null, data.appointment, data.edge, data.clientY);
                 resizeLongPressDataRef.current = null;
+                navigator.vibrate?.(15);
             }
         }, RESIZE_LONG_PRESS_DURATION_MS);
+    };
+
+    const handleResizeTouchMove = (event: TouchEvent<HTMLDivElement>) => {
+        const data = resizeLongPressDataRef.current;
+        const touch = event.touches[0];
+        if (!data || !touch) return;
+        if (
+            Math.abs(touch.clientY - data.clientY) > RESIZE_HOLD_MOVE_TOLERANCE_PX ||
+            Math.abs(touch.clientX - data.clientX) > RESIZE_HOLD_MOVE_TOLERANCE_PX
+        ) {
+            handleResizeTouchEnd();
+        }
     };
 
     const handleResizeTouchEnd = () => {
@@ -1175,7 +1203,9 @@ export function SchedulePage() {
             if (!session) {
                 return;
             }
-            const deltaSlots = Math.round((clientY - session.startY) / SLOT_HEIGHT_PX);
+            const deltaSlots = Math.round(
+                (clientY - session.startY) / (SLOT_HEIGHT_PX * session.scale)
+            );
 
             let nextStartMinutes = session.initialStartMinutes;
             let nextDuration = session.initialDuration;
@@ -1705,11 +1735,14 @@ export function SchedulePage() {
                                             </button>
                                             {dayCount >= 2 && (
                                                 <button
-                                                    onClick={() => void handleAutoArrangeDay(date)}
+                                                    onClick={() => void prepareOptimizeDay(date)}
                                                     disabled={isAutoArranging}
-                                                    className="mt-1 text-[9px] text-[var(--color-primary)] hover:underline disabled:opacity-50 opacity-70 hover:opacity-100"
+                                                    title="Optimize route for this day (preview first)"
+                                                    aria-label={`Optimize route for ${date}`}
+                                                    className="mt-1 inline-flex items-center gap-1 min-h-[26px] px-1.5 rounded-full text-[11px] font-medium text-[var(--color-primary)] bg-[var(--color-primary-light)] hover:brightness-95 disabled:opacity-50"
                                                 >
-                                                    {isAutoArranging ? "..." : "Optimize"}
+                                                    <Route className="w-3.5 h-3.5" />
+                                                    <span className={viewMode === 'day' ? '' : 'hidden sm:inline'}>{isAutoArranging ? "..." : "Optimize"}</span>
                                                 </button>
                                             )}
                                         </div>
@@ -1740,18 +1773,10 @@ export function SchedulePage() {
                             {/* Day columns */}
                             {displayDates.map((date) => {
                                 const dayAppointments = appointmentsByDay[date] ?? [];
-                                const groupedByStartTime = dayAppointments.reduce<Record<string, Appointment[]>>(
-                                    (current, appointment) => {
-                                        const renderedStartTime = minutesToTimeString(
-                                            getRenderedStartMinutes(appointment)
-                                        );
-                                        if (!current[renderedStartTime]) {
-                                            current[renderedStartTime] = [];
-                                        }
-                                        current[renderedStartTime].push(appointment);
-                                        return current;
-                                    },
-                                    {}
+                                const overlapLayout = layoutDayAppointments(
+                                    dayAppointments,
+                                    getRenderedStartMinutes,
+                                    getRenderedDuration
                                 );
                                 const isSelectedDay = date === selectedDate;
                                 const isTodayColumn = date === todayIso();
@@ -1863,18 +1888,10 @@ export function SchedulePage() {
                                                         SLOT_HEIGHT_PX -
                                                         2
                                                 );
-                                                const sameStartGroup =
-                                                    groupedByStartTime[minutesToTimeString(startMinutes)] ?? [];
-                                                const groupSize = Math.max(1, sameStartGroup.length);
-                                                const groupIndex = Math.max(
-                                                    0,
-                                                    sameStartGroup.findIndex((apt) => apt.id === appointment.id)
-                                                );
-                                                // Divide width among overlapping appointments in both views
+                                                // Overlapping visits sit side by side in columns
                                                 const isDayView = viewMode === 'day';
-                                                const widthPct = 100 / groupSize;
-                                                const leftStyle = groupSize === 1 ? '4px' : `calc(${groupIndex * widthPct}% + 2px)`;
-                                                const widthStyle = groupSize === 1 ? 'calc(100% - 8px)' : `calc(${widthPct}% - 4px)`;
+                                                const chipLayout = overlapLayout[appointment.id];
+                                                const { leftStyle, widthStyle } = overlapChipPosition(chipLayout);
                                                 const isActiveMove =
                                                     moveAppointmentId === appointment.id ||
                                                     copyAppointmentId === appointment.id ||
@@ -1963,6 +1980,11 @@ export function SchedulePage() {
                                                             <div className={`font-semibold truncate leading-[1.2] w-full overflow-hidden drop-shadow-sm ${
                                                                 isDayView ? 'text-[16px] min-h-[20px]' : 'text-[13px] min-h-[16px]'
                                                             }`}>
+                                                                {chipLayout?.conflict && (
+                                                                    <span title="Overlaps another visit" role="img" aria-label="Overlaps another visit">
+                                                                        <AlertTriangle className={`inline-block align-[-2px] mr-0.5 text-amber-300 ${isDayView ? 'w-4 h-4' : 'w-3 h-3'}`} />
+                                                                    </span>
+                                                                )}
                                                                 {!isPersonal && <VisitStatusTag status={appointment.status} />}
                                                                 {chipName}
                                                             </div>
@@ -2050,10 +2072,10 @@ export function SchedulePage() {
                                                                 handleResizeStart(event as unknown as MouseEvent<HTMLButtonElement>, appointment, "top");
                                                             }}
                                                             onTouchStart={(event) => handleResizeTouchStart(event, appointment, "top")}
-                                                            onTouchMove={handleResizeTouchEnd}
+                                                            onTouchMove={handleResizeTouchMove}
                                                             onTouchEnd={handleResizeTouchEnd}
                                                             onTouchCancel={handleResizeTouchEnd}
-                                                            className={`absolute left-0 right-0 top-0 cursor-ns-resize pointer-events-auto ${isDayView ? 'h-8' : 'h-4'}`}
+                                                            className={`absolute left-0 right-0 top-0 cursor-ns-resize pointer-events-auto ${isDayView ? 'h-4' : 'h-2.5'}`}
                                                             style={{ touchAction: 'auto' }}
                                                         />
                                                         {/* Bottom resize handle */}
@@ -2063,12 +2085,23 @@ export function SchedulePage() {
                                                                 handleResizeStart(event as unknown as MouseEvent<HTMLButtonElement>, appointment, "bottom");
                                                             }}
                                                             onTouchStart={(event) => handleResizeTouchStart(event, appointment, "bottom")}
-                                                            onTouchMove={handleResizeTouchEnd}
+                                                            onTouchMove={handleResizeTouchMove}
                                                             onTouchEnd={handleResizeTouchEnd}
                                                             onTouchCancel={handleResizeTouchEnd}
-                                                            className={`absolute left-0 right-0 bottom-0 cursor-ns-resize pointer-events-auto ${isDayView ? 'h-8' : 'h-4'}`}
+                                                            className={`absolute left-0 right-0 bottom-0 cursor-ns-resize pointer-events-auto flex items-end justify-center pb-0.5 ${isDayView ? 'h-5' : 'h-3'}`}
                                                             style={{ touchAction: 'auto' }}
-                                                        />
+                                                        >
+                                                            {/* Grip so the resize edge is findable */}
+                                                            <span
+                                                                className={`block h-[3px] rounded-full bg-white/70 transition-opacity ${
+                                                                    isActiveResize
+                                                                        ? 'w-8 opacity-100'
+                                                                        : isDayView
+                                                                            ? 'w-5 opacity-40'
+                                                                            : 'w-5 opacity-0 group-hover:opacity-60'
+                                                                }`}
+                                                            />
+                                                        </div>
 
                                                     </div>
                                                 );
@@ -2318,6 +2351,19 @@ export function SchedulePage() {
             )}
 
             <UndoSurface />
+
+            {optimizePreview && (
+                <OptimizeDayModal
+                    date={optimizePreview.date}
+                    plan={optimizePreview.plan}
+                    getName={(id) => {
+                        const apt = appointments.find((a) => a.id === id);
+                        return apt ? getPatientName(apt.patientId, apt) : "Visit";
+                    }}
+                    onApply={() => void applyOptimizePreview()}
+                    onCancel={cancelOptimizePreview}
+                />
+            )}
 
 
             {/* Maps Choice Menu */}

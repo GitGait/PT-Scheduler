@@ -15,6 +15,8 @@ import { ChipNoteEditor } from "./appointments/ChipNoteEditor";
 import { useChipNoteEditor } from "./appointments/useChipNoteEditor";
 import { firstMeaningfulNoteLine, meaningfulNoteLines } from "../utils/chipNoteText";
 import { beginUndoBatch, endUndoBatch, abortUndoBatch } from "../stores/undoStore";
+import { AppointmentTimingFields } from "./appointments/AppointmentTimingFields";
+import { isValidQuarterHour } from "../utils/scheduling";
 
 interface AppointmentDetailModalProps {
     appointment: Appointment;
@@ -58,6 +60,9 @@ export function AppointmentDetailModal({
     const [siblingCount, setSiblingCount] = useState(0);
     const [applyAddressToAll, setApplyAddressToAll] = useState(false);
     const [confirmingDelete, setConfirmingDelete] = useState<"this" | "all" | null>(null);
+    const [visitDate, setVisitDate] = useState("");
+    const [startTime, setStartTime] = useState("");
+    const [duration, setDuration] = useState(60);
 
     const isPersonal = isPersonalEvent(appointment);
     const initializedRef = useRef(false);
@@ -101,6 +106,9 @@ export function AppointmentDetailModal({
             setAltContacts(patient.alternateContacts?.length ? [...patient.alternateContacts] : []);
         }
         setVisitType(appointment.visitType ?? null);
+        setVisitDate(appointment.date);
+        setStartTime(appointment.startTime);
+        setDuration(appointment.duration);
         setPersonalTitle(appointment.title || "");
         setPersonalAddress(appointment.address || "");
         setPersonalCategory(appointment.personalCategory || "other");
@@ -171,6 +179,24 @@ export function AppointmentDetailModal({
             return;
         }
 
+        if (!visitDate) {
+            setError("Please choose a date.");
+            return;
+        }
+        // Imported visits can sit off the quarter hour; only check a new time.
+        if (startTime !== appointment.startTime && !isValidQuarterHour(startTime)) {
+            setError("Start time must be on the quarter hour (:00, :15, :30, :45).");
+            return;
+        }
+        const timingChanged =
+            visitDate !== appointment.date ||
+            startTime !== appointment.startTime ||
+            duration !== appointment.duration;
+        // Only this occurrence moves, even for a recurring personal event.
+        const timingChanges: Partial<Appointment> = timingChanged
+            ? { date: visitDate, startTime, duration }
+            : {};
+
         setIsSaving(true);
         setError(null);
         setSuccessMessage(null);
@@ -186,7 +212,7 @@ export function AppointmentDetailModal({
                 const addressChanged = personalAddress.trim() !== (appointment.address || "");
                 const categoryChanged = personalCategory !== (appointment.personalCategory || "other");
 
-                if (titleChanged || addressChanged || categoryChanged) {
+                if (titleChanged || addressChanged || categoryChanged || timingChanged) {
                     // Fan out across recurring siblings as ONE undo entry, so
                     // reverting a recurring edit doesn't take N taps. Siblings
                     // are fetched first because the batch label carries a count.
@@ -207,6 +233,7 @@ export function AppointmentDetailModal({
                             title: personalTitle.trim(),
                             address: personalAddress.trim() || undefined,
                             personalCategory,
+                            ...timingChanges,
                         });
 
                         for (const sibling of siblings) {
@@ -246,7 +273,7 @@ export function AppointmentDetailModal({
                 const notesChanged = patientNotes.trim() !== (patient!.notes || "");
                 const patientChanged = phonesChanged || address !== patient!.address || altContactsChanged || nicknamesChanged || facilityChanged || fullNameChanged || notesChanged;
                 const visitTypeChanged = visitType !== (appointment.visitType ?? null);
-                const appointmentChanged = visitTypeChanged;
+                const appointmentChanged = visitTypeChanged || timingChanged;
 
                 if (patientChanged) {
                     await onSavePatient(patient!.id, {
@@ -280,6 +307,7 @@ export function AppointmentDetailModal({
                 if (appointmentChanged) {
                     await onSaveAppointment(appointment.id, {
                         visitType: visitType,
+                        ...timingChanges,
                     });
                 }
 
@@ -355,6 +383,15 @@ export function AppointmentDetailModal({
                             {" "}({appointment.duration} min)
                         </p>
                     </div>
+
+                    <AppointmentTimingFields
+                        date={visitDate}
+                        startTime={startTime}
+                        duration={duration}
+                        onDateChange={setVisitDate}
+                        onStartTimeChange={setStartTime}
+                        onDurationChange={setDuration}
+                    />
 
                     {isPersonal ? (
                         <>
