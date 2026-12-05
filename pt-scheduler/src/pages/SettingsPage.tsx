@@ -3,7 +3,7 @@ import { usePatientStore, useSyncStore, useThemeStore, type ThemeMode } from "..
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { VisitTypeSettingsCard } from "../components/settings/VisitTypeSettingsCard";
-import { initAuth, isSignedIn, signIn, signOut, getAccessToken, AUTH_STATE_CHANGED_EVENT } from "../api/auth";
+import { initAuth, isSignedIn, signIn, signOut, getAccessToken, reloadGoogleIdentityScript, AUTH_STATE_CHANGED_EVENT } from "../api/auth";
 import { fetchPatientSnapshotFromSheet } from "../api/sheets";
 import { createCalendarEvent, listCalendars } from "../api/calendar";
 import { geocodeAddress } from "../api/geocode";
@@ -203,7 +203,13 @@ export function SettingsPage() {
         } catch (err) {
             const message = err instanceof Error ? err.message : "Google auth initialization failed";
             setAuthReady(false);
-            setStatusError(message);
+            if (message.includes("Google Identity Services not loaded")) {
+                // Usually the app was opened with no signal; fetch the script again.
+                reloadGoogleIdentityScript();
+                setStatusError("Google sign-in is still loading. Check your signal and try again in a few seconds.");
+            } else {
+                setStatusError(message);
+            }
             return false;
         }
     };

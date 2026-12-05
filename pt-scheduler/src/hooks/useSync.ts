@@ -4,7 +4,7 @@
 
 import { useEffect, useCallback, useRef, useState } from "react";
 import { useSyncStore, usePatientStore } from "../stores";
-import { isSignedIn, getAccessToken } from "../api/auth";
+import { isSignedIn, getAccessToken, AUTH_STATE_CHANGED_EVENT } from "../api/auth";
 import {
     deletePatientsFromSheetByIds,
     fetchPatientSnapshotFromSheet,
@@ -708,15 +708,28 @@ export function useSync(config: SyncConfig | null) {
             void runFastSync({ force: true });
         };
 
+        // Sign-in often finishes after this effect's first sync was skipped
+        // (cold start, or a session restored once the signal came back).
+        let wasSignedIn = isSignedIn();
+        const handleAuthStateChanged = () => {
+            const signedInNow = isSignedIn();
+            if (signedInNow && !wasSignedIn) {
+                void runFullSync();
+            }
+            wasSignedIn = signedInNow;
+        };
+
         window.addEventListener("focus", handleWindowFocus);
         document.addEventListener("visibilitychange", handleVisibilityChange);
         window.addEventListener(REQUEST_SYNC_EVENT, handleRequestSync);
+        window.addEventListener(AUTH_STATE_CHANGED_EVENT, handleAuthStateChanged);
 
         return () => {
             window.clearInterval(intervalId);
             window.removeEventListener("focus", handleWindowFocus);
             document.removeEventListener("visibilitychange", handleVisibilityChange);
             window.removeEventListener(REQUEST_SYNC_EVENT, handleRequestSync);
+            window.removeEventListener(AUTH_STATE_CHANGED_EVENT, handleAuthStateChanged);
         };
     }, [
         isOnline,

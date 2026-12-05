@@ -10,8 +10,56 @@ const SCOPES = [
 ].join(" ");
 
 const TOKEN_STORAGE_KEY = "ptScheduler.googleAuthToken";
+// Set when the user signs out or the server says the session is gone, so the
+// background restore stops asking. Cleared by any successful sign-in.
+const SESSION_ENDED_KEY = "ptScheduler.googleSessionEnded";
+const GIS_SCRIPT_SRC = "https://accounts.google.com/gsi/client";
+// How long to wait before trying again when a refresh fails for a reason
+// other than the server rejecting it (no signal, timeout, server error).
+const REFRESH_RETRY_MS = 60_000;
 
 export const AUTH_STATE_CHANGED_EVENT = "pt-scheduler:auth-state-changed";
+
+/** The server rejected the refresh: the user really has to sign in again. */
+export class AuthRejectedError extends Error {
+    constructor(message = "Google session expired") {
+        super(message);
+        this.name = "AuthRejectedError";
+    }
+}
+
+function markSessionEnded(ended: boolean): void {
+    if (typeof window === "undefined") return;
+    if (ended) {
+        window.localStorage.setItem(SESSION_ENDED_KEY, "1");
+    } else {
+        window.localStorage.removeItem(SESSION_ENDED_KEY);
+    }
+}
+
+/**
+ * True unless the user signed out or the server rejected the session. While
+ * true, a failed restore (offline, timeout) is worth trying again later.
+ */
+export function canRestoreSession(): boolean {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(SESSION_ENDED_KEY) !== "1";
+}
+
+/**
+ * Load Google's sign-in script again. The copy in index.html never loads if
+ * the app was opened with no signal, and the browser won't retry it.
+ */
+export function reloadGoogleIdentityScript(): void {
+    if (typeof document === "undefined" || window.google?.accounts?.oauth2) return;
+    document
+        .querySelectorAll<HTMLScriptElement>(`script[src="${GIS_SCRIPT_SRC}"]`)
+        .forEach((el) => el.remove());
+    const script = document.createElement("script");
+    script.src = GIS_SCRIPT_SRC;
+    script.async = true;
+    document.head.appendChild(script);
+}
 
 interface GoogleCodeClient {
     requestCode: () => void;
@@ -87,6 +135,7 @@ function setToken(token: string, expiresInSeconds: number): void {
     accessToken = token;
     tokenExpiresAt = Date.now() + expiresInSeconds * 1000;
     persistToken();
+    markSessionEnded(false);
     scheduleTokenRefresh(expiresInSeconds);
 }
 
@@ -101,25 +150,42 @@ function clearToken(): void {
 }
 
 function scheduleTokenRefresh(expiresInSeconds: number): void {
-    if (refreshTimerId !== null) {
-        clearTimeout(refreshTimerId);
-        refreshTimerId = null;
-    }
-
     // Refresh 5 minutes before expiry
     const delayMs = (expiresInSeconds - 300) * 1000;
-    if (delayMs <= 0) return;
+    if (delayMs <= 0) {
+        if (refreshTimerId !== null) {
+            clearTimeout(refreshTimerId);
+            refreshTimerId = null;
+        }
+        return;
+    }
 
     console.log(`[Auth] Scheduling token refresh in ${Math.round(delayMs / 1000)}s`);
+    scheduleRefreshAttempt(delayMs);
+}
+
+function scheduleRefreshAttempt(delayMs: number): void {
+    if (refreshTimerId !== null) {
+        clearTimeout(refreshTimerId);
+    }
     refreshTimerId = setTimeout(async () => {
         refreshTimerId = null;
         try {
             await refreshViaServer();
             // Success — setToken schedules the next refresh
-        } catch {
-            console.warn("[Auth] Silent token refresh failed");
-            clearToken();
-            window.dispatchEvent(new Event(AUTH_STATE_CHANGED_EVENT));
+        } catch (err) {
+            if (err instanceof AuthRejectedError) {
+                console.warn("[Auth] Google session ended; sign-in needed");
+                clearToken();
+                window.dispatchEvent(new Event(AUTH_STATE_CHANGED_EVENT));
+                return;
+            }
+            // No signal or a server hiccup: keep the current token (it is
+            // still good for a few minutes) and try again shortly.
+            console.warn("[Auth] Token refresh failed, will retry");
+            if (accessToken) {
+                scheduleRefreshAttempt(REFRESH_RETRY_MS);
+            }
         }
     }, delayMs);
 }
@@ -146,8 +212,14 @@ async function refreshViaServer(): Promise<string> {
         clearTimeout(timeout);
     }
 
+    if (resp.status === 401) {
+        // No refresh cookie, or Google revoked it. Retrying won't help.
+        markSessionEnded(true);
+        throw new AuthRejectedError();
+    }
+
     if (!resp.ok) {
-        throw new Error("Refresh failed");
+        throw new Error(`Refresh failed (${resp.status})`);
     }
 
     const data: ServerTokenResponse = await resp.json();
@@ -311,6 +383,7 @@ export async function tryRestoreSignIn(): Promise<boolean> {
  */
 export function signOut(): void {
     clearToken();
+    markSessionEnded(true);
     window.dispatchEvent(new Event(AUTH_STATE_CHANGED_EVENT));
 
     // Clear the server-side refresh token cookie
