@@ -1,5 +1,5 @@
 import { db } from "./schema";
-import type { Patient, SyncQueueItem } from "../types";
+import type { Patient, PatientStatus, SyncQueueItem } from "../types";
 
 const SHEET_PATIENT_IDS_KEY_PREFIX = "ptScheduler.sheetPatientIds.";
 
@@ -16,8 +16,13 @@ export interface PatientSheetSyncResult {
  */
 export async function reconcilePatientsFromSheetSnapshot(
     spreadsheetId: string,
-    sheetPatients: Patient[]
+    sheetPatients: Patient[],
+    options?: {
+        /** Don't delete local patients with these statuses (their tab was unreadable). */
+        keepStatuses?: PatientStatus[];
+    }
 ): Promise<PatientSheetSyncResult> {
+    const keepStatuses = new Set(options?.keepStatuses ?? []);
     const pendingPatientIds = await getPendingPatientSyncIds();
 
     let upsertedCount = 0;
@@ -64,6 +69,10 @@ export async function reconcilePatientsFromSheetSnapshot(
 
         const existing = await db.patients.get(patientId);
         if (!existing) {
+            continue;
+        }
+        if (keepStatuses.has(existing.status)) {
+            currentSheetIds.add(patientId); // keep tracking until the tab is back
             continue;
         }
 

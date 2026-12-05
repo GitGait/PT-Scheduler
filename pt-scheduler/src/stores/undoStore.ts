@@ -132,6 +132,8 @@ export function labelFor(entry: UndoEntryInput): string {
         case "hold":
             return "Moved to On Hold";
         case "patient":
+            if (entry.after.status === "discharged") return "Patient discharged";
+            if (entry.after.status !== undefined) return "Patient status changed";
             return "Note updated";
         case "update":
             switch (entry.reason) {

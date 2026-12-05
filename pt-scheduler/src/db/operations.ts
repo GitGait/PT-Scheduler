@@ -523,7 +523,58 @@ export const syncQueueDB = {
     async getFailed(): Promise<SyncQueueItem[]> {
         return db.syncQueue.where("status").equals("failed").toArray();
     },
+
+    /** Count items that gave up retrying */
+    async getFailedCount(): Promise<number> {
+        return db.syncQueue.where("status").equals("failed").count();
+    },
+
+    /**
+     * Put every failed or waiting item back at the front of the line: failed
+     * items become pending with a fresh retry budget, and any backoff wait is
+     * cleared. Called when the app starts, comes back online, or the user taps
+     * "Retry all". Returns how many items were reset.
+     */
+    async retryAll(): Promise<number> {
+        return db.syncQueue
+            .filter(
+                (item) =>
+                    item.status === "failed" ||
+                    (item.status === "pending" && item.nextRetryAt !== undefined)
+            )
+            .modify((item) => {
+                if (item.status === "failed") {
+                    item.retryCount = 0;
+                }
+                item.status = "pending";
+                item.nextRetryAt = undefined;
+            });
+    },
+
+    /** Drop every failed item (user chose to discard them) */
+    async discardFailed(): Promise<number> {
+        return db.syncQueue.where("status").equals("failed").delete();
+    },
+
+    /** True when this entity still has an unsent change in the queue */
+    async hasQueued(entity: SyncEntity, entityId: string): Promise<boolean> {
+        const match = await db.syncQueue
+            .filter(
+                (item) =>
+                    item.entity === entity &&
+                    item.data.entityId === entityId &&
+                    item.status !== "synced"
+            )
+            .first();
+        return match !== undefined;
+    },
 };
+
+/** Retry waits for sync items: 1 min, 5 min, 15 min, 1 h, then 1 h. */
+export function getSyncRetryDelayMs(retryCount: number): number {
+    const steps = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+    return steps[Math.min(Math.max(retryCount, 1) - 1, steps.length - 1)];
+}
 
 // =============================================================================
 // Geocode Cache Operations

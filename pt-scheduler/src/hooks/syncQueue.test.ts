@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SyncQueueItem } from "../types";
 import { markFailure, markProcessing, markSuccess, takeBatch } from "./syncQueue";
+import { isTransientSyncError } from "./useSync";
 
 function makeItem(overrides: Partial<SyncQueueItem> = {}): SyncQueueItem {
   return {
@@ -62,3 +63,19 @@ describe("syncQueue", () => {
   });
 });
 
+
+
+describe("isTransientSyncError", () => {
+    it("treats connection, sign-in and server problems as temporary", () => {
+        expect(isTransientSyncError(new TypeError("Failed to fetch"))).toBe(true);
+        expect(isTransientSyncError(new Error("Not authenticated"))).toBe(true);
+        expect(isTransientSyncError(new Error("Request timed out after 30s"))).toBe(true);
+        expect(isTransientSyncError(new Error("Calendar API error (503)"))).toBe(true);
+        expect(isTransientSyncError(new Error("Sheets API error (429)"))).toBe(true);
+    });
+
+    it("treats a bad request as a real failure", () => {
+        expect(isTransientSyncError(new Error("Calendar API error (400)"))).toBe(false);
+        expect(isTransientSyncError(new Error("Spreadsheet ID not configured"))).toBe(false);
+    });
+});

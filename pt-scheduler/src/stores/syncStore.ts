@@ -43,6 +43,10 @@ interface SyncState {
     /** How many sync operations are in flight (internal, not for UI) */
     _syncDepth: number;
     pendingCount: number;
+    /** Queue items that stopped retrying and need the user's attention */
+    failedCount: number;
+    /** Most recent sync problem (shown in Settings); null when the last run was clean */
+    lastSyncError: string | null;
     spreadsheetId: string;
     calendarId: string;
 }
@@ -64,6 +68,8 @@ export const useSyncStore = create<SyncState & SyncActions>((set) => ({
     isSyncing: false,
     _syncDepth: 0,
     pendingCount: 0,
+    failedCount: 0,
+    lastSyncError: null,
     spreadsheetId: initialSyncConfig.spreadsheetId,
     calendarId: initialSyncConfig.calendarId,
 
@@ -87,8 +93,11 @@ export const useSyncStore = create<SyncState & SyncActions>((set) => ({
 
     refreshPendingCount: async () => {
         try {
-            const count = await syncQueueDB.getPendingCount();
-            set({ pendingCount: count });
+            const [count, failed] = await Promise.all([
+                syncQueueDB.getPendingCount(),
+                syncQueueDB.getFailedCount(),
+            ]);
+            set({ pendingCount: count, failedCount: failed });
         } catch {
             // Silently fail - not critical
         }

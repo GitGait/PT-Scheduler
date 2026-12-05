@@ -7,7 +7,7 @@ import { useSyncStore, usePatientStore } from "../stores";
 import { isSignedIn, getAccessToken } from "../api/auth";
 import {
     deletePatientsFromSheetByIds,
-    fetchPatientsFromSheet,
+    fetchPatientSnapshotFromSheet,
     syncPatientToSheetByStatus,
     fetchDayNotesFromSheet,
     upsertDayNoteToSheet,
@@ -30,7 +30,7 @@ import { reconcilePatientsFromSheetSnapshot } from "../db/patientSheetSync";
 import { reconcileDayNotesFromSheetSnapshot, reconcileQuickNoteFromSheet } from "../db/dayNoteSheetSync";
 import { reconcileVisitTypesFromSheetSnapshot } from "../db/visitTypeSheetSync";
 import { useVisitTypeStore } from "../stores/visitTypeStore";
-import { syncQueueDB, getDeletedPatientIds, getDeletedAppointmentIds, cleanExpiredDeletedAppointmentIds } from "../db/operations";
+import { syncQueueDB, getSyncRetryDelayMs, getDeletedPatientIds, getDeletedAppointmentIds, cleanExpiredDeletedAppointmentIds } from "../db/operations";
 import type { AppointmentStatus, SyncQueueItem, VisitType } from "../types";
 import { isPlausibleVisitTypeCode } from "../utils/visitTypeCodes";
 import { PERSONAL_PATIENT_ID, parsePersonalCategory } from "../utils/personalEventColors";
@@ -76,7 +76,14 @@ export function useSync(config: SyncConfig | null) {
     const { isOnline, isSyncing, pendingCount, refreshPendingCount } = useSyncStore();
     const { loadAll } = usePatientStore();
     const [lastSyncError, setLastSyncError] = useState<string | null>(null);
-    const queueRunInFlightRef = useRef(false);
+
+    // Mirror into the store so Settings can show it.
+    useEffect(() => {
+        useSyncStore.setState({ lastSyncError });
+    }, [lastSyncError]);
+    // The running queue pass, so a second caller waits for it instead of
+    // racing ahead (a pull during an unfinished push reverts local edits).
+    const queueRunPromiseRef = useRef<Promise<Set<string>> | null>(null);
     const calendarSyncLockRef = useRef(false);
 
     /**
@@ -90,8 +97,10 @@ export function useSync(config: SyncConfig | null) {
                 return;
             }
 
-            const patients = await fetchPatientsFromSheet(config.spreadsheetId);
-            await reconcilePatientsFromSheetSnapshot(config.spreadsheetId, patients);
+            const snapshot = await fetchPatientSnapshotFromSheet(config.spreadsheetId);
+            await reconcilePatientsFromSheetSnapshot(config.spreadsheetId, snapshot.patients, {
+                keepStatuses: snapshot.missingStatuses,
+            });
 
             await loadAll();
             markSheetsAutoSyncRun(config.spreadsheetId);
@@ -109,6 +118,8 @@ export function useSync(config: SyncConfig | null) {
         if (!config?.spreadsheetId || !isSignedIn()) return;
         try {
             const sheetNotes = await fetchDayNotesFromSheet(config.spreadsheetId);
+            // Tab missing or renamed: leave local day notes alone.
+            if (sheetNotes === null) return;
             const result = await reconcileDayNotesFromSheetSnapshot(config.spreadsheetId, sheetNotes);
             if ((result.upserted > 0 || result.deleted > 0) && typeof window !== "undefined") {
                 window.dispatchEvent(new Event(DAY_NOTES_SYNCED_EVENT));
@@ -471,13 +482,18 @@ export function useSync(config: SyncConfig | null) {
                 const knownEventId = appointment.calendarEventId ?? mappedEvent?.googleEventId;
 
                 if (knownEventId) {
-                    if (
-                        appointment.calendarEventId !== knownEventId ||
-                        appointment.syncStatus !== "synced"
-                    ) {
+                    // Only clear a stale "pending"/"local" flag when nothing for
+                    // this appointment is still waiting in the queue. Marking a
+                    // queued edit "synced" lets the calendar pull overwrite it
+                    // with the old Google data, and the edit is lost.
+                    const linkStale = appointment.calendarEventId !== knownEventId;
+                    const statusStale =
+                        appointment.syncStatus !== "synced" &&
+                        !(await syncQueueDB.hasQueued("appointment", appointment.id));
+                    if (linkStale || statusStale) {
                         await db.appointments.update(appointment.id, {
                             calendarEventId: knownEventId,
-                            syncStatus: "synced",
+                            ...(statusStale ? { syncStatus: "synced" as const } : {}),
                             updatedAt: new Date(),
                         });
                         changedAny = true;
@@ -538,52 +554,66 @@ export function useSync(config: SyncConfig | null) {
      * Process the sync queue in batches.
      */
     const processQueue = useCallback(async (): Promise<Set<string>> => {
-        const pushedAppointmentIds = new Set<string>();
-        if (!config || !isSignedIn() || !isOnline) return pushedAppointmentIds;
-        if (queueRunInFlightRef.current) return pushedAppointmentIds;
+        if (!config || !isSignedIn() || !isOnline) return new Set<string>();
+        // A pass is already running: wait for it rather than returning early,
+        // so callers (full sync) never pull while a push is still in progress.
+        if (queueRunPromiseRef.current) return queueRunPromiseRef.current;
 
-        queueRunInFlightRef.current = true;
-        useSyncStore.getState().beginSync();
-        setLastSyncError(null);
+        const runQueue = async (): Promise<Set<string>> => {
+            const pushedAppointmentIds = new Set<string>();
+            const attempted = new Set<number>();
+            useSyncStore.getState().beginSync();
+            setLastSyncError(null);
 
+            const nextBatch = async () =>
+                (await syncQueueDB.getPending())
+                    .filter((item) => typeof item.id !== "number" || !attempted.has(item.id))
+                    .slice(0, MAX_BATCH_SIZE);
+
+            try {
+                let items = await nextBatch();
+                while (items.length > 0) {
+                    for (const item of items) {
+                        const queueItemId = typeof item.id === "number" ? item.id : undefined;
+                        if (queueItemId !== undefined) attempted.add(queueItemId);
+
+                        try {
+                            await processSyncItem(item, config);
+                            if (queueItemId !== undefined) {
+                                await db.syncQueue.delete(queueItemId);
+                            }
+                            // Track appointment IDs that were successfully pushed
+                            if (item.entity === "appointment" && item.data?.entityId) {
+                                pushedAppointmentIds.add(item.data.entityId as string);
+                            }
+                        } catch (err) {
+                            await handleSyncItemError(item, err);
+                        }
+                    }
+
+                    items = await nextBatch();
+                    if (items.length > 0) {
+                        await new Promise<void>((resolve) => setTimeout(resolve, BATCH_DELAY_MS));
+                    }
+                }
+
+                await refreshPendingCount();
+            } catch (err) {
+                console.error("Queue processing failed:", err);
+                setLastSyncError(err instanceof Error ? err.message : "Queue failed");
+            } finally {
+                useSyncStore.getState().endSync();
+            }
+            return pushedAppointmentIds;
+        };
+
+        const run = runQueue();
+        queueRunPromiseRef.current = run;
         try {
-            const items = (await syncQueueDB.getPending()).slice(0, MAX_BATCH_SIZE);
-
-            for (const item of items) {
-                const queueItemId = typeof item.id === "number" ? item.id : undefined;
-
-                try {
-                    await processSyncItem(item, config);
-                    if (queueItemId !== undefined) {
-                        await db.syncQueue.delete(queueItemId);
-                    }
-                    // Track appointment IDs that were successfully pushed
-                    if (item.entity === "appointment" && item.data?.entityId) {
-                        pushedAppointmentIds.add(item.data.entityId as string);
-                    }
-                } catch (err) {
-                    await handleSyncItemError(item, err);
-                }
-            }
-
-            const remaining = (await syncQueueDB.getPending()).length;
-            if (remaining > 0) {
-                await new Promise<void>((resolve) => setTimeout(resolve, BATCH_DELAY_MS));
-                const moreIds = await processQueue();
-                for (const id of moreIds) {
-                    pushedAppointmentIds.add(id);
-                }
-            }
-
-            await refreshPendingCount();
-        } catch (err) {
-            console.error("Queue processing failed:", err);
-            setLastSyncError(err instanceof Error ? err.message : "Queue failed");
+            return await run;
         } finally {
-            queueRunInFlightRef.current = false;
-            useSyncStore.getState().endSync();
+            queueRunPromiseRef.current = null;
         }
-        return pushedAppointmentIds;
     }, [config, isOnline, refreshPendingCount]);
 
     useEffect(() => {
@@ -602,6 +632,12 @@ export function useSync(config: SyncConfig | null) {
 
             useSyncStore.getState().beginSync();
             try {
+                // App start or back online: retry anything that gave up or is
+                // sitting out a backoff wait from when the signal was bad.
+                if ((await syncQueueDB.retryAll()) > 0) {
+                    await refreshPendingCount();
+                }
+
                 // Push local changes first to avoid pull overwriting them.
                 // Track which appointment IDs were pushed so we can skip them
                 // during the pull — Google Calendar may return stale data if
@@ -692,6 +728,7 @@ export function useSync(config: SyncConfig | null) {
         syncVisitTypesFromSheets,
         syncAppointmentsFromCalendar,
         processQueue,
+        refreshPendingCount,
     ]);
 
     useEffect(() => {
@@ -1028,19 +1065,40 @@ async function handleSyncItemError(item: SyncQueueItem, error: unknown): Promise
     const retryCount = (item.retryCount ?? 0) + 1;
     const lastError = error instanceof Error ? error.message : "Unknown error";
 
-    if (retryCount >= MAX_RETRIES) {
+    // Bad signal, timeouts, rate limits, Google outages and expired sign-ins
+    // fix themselves, so those items keep retrying instead of giving up.
+    if (retryCount >= MAX_RETRIES && !isTransientSyncError(error)) {
         await db.syncQueue.update(queueItemId, {
             status: "failed",
             retryCount,
             lastError,
         });
     } else {
-        const backoffMs = Math.min(1000 * Math.pow(2, retryCount), 60000);
         await db.syncQueue.update(queueItemId, {
             status: "pending",
             retryCount,
             lastError,
-            nextRetryAt: new Date(Date.now() + backoffMs),
+            nextRetryAt: new Date(Date.now() + getSyncRetryDelayMs(retryCount)),
         });
     }
+}
+
+/**
+ * Errors worth retrying forever: no connection, timeouts, sign-in expiry,
+ * rate limits and server-side (5xx) failures. Anything else (a bad request,
+ * a missing sheet) is counted toward MAX_RETRIES and then shown as failed.
+ */
+export function isTransientSyncError(error: unknown): boolean {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+    if (error instanceof TypeError) return true; // fetch() network failure
+    if (error && typeof error === "object" && "status" in error) {
+        const status = (error as { status: unknown }).status;
+        if (typeof status === "number" && (status === 401 || status === 408 || status === 429 || status >= 500)) {
+            return true;
+        }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return /not authenticated|timed out|network|failed to fetch|load failed|rate limit|quota|\((401|408|429|5\d\d)\)|backend error|internal error|unavailable/i.test(
+        message
+    );
 }

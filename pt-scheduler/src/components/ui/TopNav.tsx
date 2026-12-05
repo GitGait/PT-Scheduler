@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { isSignedIn, signIn, tryRestoreSignIn, AUTH_STATE_CHANGED_EVENT } from "../../api/auth";
 import { REQUEST_SYNC_EVENT } from "../../hooks/useSync";
+import { syncQueueDB } from "../../db/operations";
 import { useSyncStore } from "../../stores";
 import { UndoPill } from "./UndoDeleteToast";
 
@@ -30,6 +31,7 @@ const navItems = [
 
 export function TopNav({ onMenuClick, showMenuButton = true }: TopNavProps) {
   const isSyncing = useSyncStore((s) => s.isSyncing);
+  const failedCount = useSyncStore((s) => s.failedCount);
   const syncReady = useSyncStore((s) => s.isOnline && !!(s.spreadsheetId || s.calendarId));
   const [googleSignedIn, setGoogleSignedIn] = useState(() => isSignedIn());
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -215,23 +217,35 @@ export function TopNav({ onMenuClick, showMenuButton = true }: TopNavProps) {
         </button>
         <button
           onClick={() => {
-            window.dispatchEvent(new Event(REQUEST_SYNC_EVENT));
+            // Tapping sync also gives failed changes another try.
+            const requestSync = () => window.dispatchEvent(new Event(REQUEST_SYNC_EVENT));
+            if (failedCount > 0) {
+              void syncQueueDB.retryAll().then(requestSync, requestSync);
+            } else {
+              requestSync();
+            }
             setSyncCooldown(true);
             if (syncCooldownRef.current) clearTimeout(syncCooldownRef.current);
             syncCooldownRef.current = setTimeout(() => setSyncCooldown(false), 10000);
           }}
           disabled={isSyncing || syncCooldown || !googleSignedIn || !syncReady}
-          className={`w-10 h-10 flex items-center justify-center rounded-full transition-colors ${
+          className={`relative w-10 h-10 flex items-center justify-center rounded-full transition-colors ${
             isSyncing || syncCooldown
               ? "cursor-wait"
               : googleSignedIn && syncReady
               ? "hover:bg-[var(--color-surface-hover)] cursor-pointer"
               : "opacity-40 cursor-not-allowed"
           }`}
-          title={isSyncing ? "Syncing..." : syncCooldown ? "Sync in progress..." : !googleSignedIn ? "Sign in to sync" : !syncReady ? "Offline or not configured" : "Sync now"}
+          title={failedCount > 0 ? `${failedCount} change${failedCount === 1 ? "" : "s"} failed to sync. See Settings` : isSyncing ? "Syncing..." : syncCooldown ? "Sync in progress..." : !googleSignedIn ? "Sign in to sync" : !syncReady ? "Offline or not configured" : "Sync now"}
           aria-label="Sync now"
         >
           <RefreshCw className={`w-5 h-5 text-[var(--color-text-secondary)] ${isSyncing || syncCooldown ? "animate-spin" : ""}`} />
+          {failedCount > 0 && (
+            <span
+              className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-red-500 ring-2 ring-[var(--color-surface)]"
+              aria-hidden="true"
+            />
+          )}
         </button>
       </div>
     </header>

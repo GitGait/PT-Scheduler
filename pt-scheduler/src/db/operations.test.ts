@@ -462,6 +462,26 @@ describe("syncQueueDB", () => {
         const item = await db.syncQueue.get(id);
         expect(item?.status).toBe("synced");
     });
+
+    it("retryAll revives failed items and clears backoff waits", async () => {
+        const failedId = await syncQueueDB.add({ type: "update", entity: "appointment", data: { entityId: "a1" } });
+        const waitingId = await syncQueueDB.add({ type: "update", entity: "appointment", data: { entityId: "a2" } });
+        await db.syncQueue.update(failedId, { status: "failed", retryCount: 5, lastError: "boom" });
+        await db.syncQueue.update(waitingId, { retryCount: 2, nextRetryAt: new Date(Date.now() + 3_600_000) });
+
+        expect(await syncQueueDB.getFailedCount()).toBe(1);
+        expect(await syncQueueDB.retryAll()).toBe(2);
+
+        expect(await syncQueueDB.getFailedCount()).toBe(0);
+        expect((await syncQueueDB.getPending()).length).toBe(2);
+        expect((await db.syncQueue.get(failedId))?.retryCount).toBe(0);
+    });
+
+    it("hasQueued reports unsent changes for one record", async () => {
+        await syncQueueDB.add({ type: "update", entity: "appointment", data: { entityId: "a1" } });
+        expect(await syncQueueDB.hasQueued("appointment", "a1")).toBe(true);
+        expect(await syncQueueDB.hasQueued("appointment", "a2")).toBe(false);
+    });
 });
 
 describe("geocodeCacheDB", () => {
@@ -475,7 +495,8 @@ describe("geocodeCacheDB", () => {
             lat: 39.7994,
             lng: -89.6442,
             formattedAddress: "123 Main St, Springfield, IL 62701, USA",
-            createdAt: new Date("2026-04-15T12:00:00Z"),
+            // Must be recent: entries older than GEOCODE_TTL_MS are treated as a miss.
+            createdAt: new Date(),
         };
 
         await geocodeCacheDB.put(entry);

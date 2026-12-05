@@ -47,6 +47,7 @@ async function seedPatientWithVisit(visitType: string): Promise<string> {
 }
 
 beforeEach(async () => {
+    localStorage.clear();
     await db.patients.clear();
     await db.appointments.clear();
     await db.visitTypes.clear();
@@ -73,6 +74,35 @@ describe("processAutoDischarges", () => {
 
         expect(await processAutoDischarges()).toBe(1);
         expect((await db.patients.get(patientId))?.status).toBe("discharged");
+    });
+
+    it("does not re-discharge a patient who was reactivated afterwards", async () => {
+        const patientId = await seedPatientWithVisit("PT19");
+
+        expect(await processAutoDischarges()).toBe(1);
+        await db.patients.update(patientId, { status: "active" });
+
+        expect(await processAutoDischarges()).toBe(0);
+        expect((await db.patients.get(patientId))?.status).toBe("active");
+    });
+
+    it("leaves a patient active when a visit is booked after the discharge visit", async () => {
+        const patientId = await seedPatientWithVisit("PT19");
+        await db.appointments.put({
+            id: uuidv4(),
+            patientId,
+            date: isoDaysAgo(-3),
+            startTime: "10:00",
+            duration: 60,
+            status: "scheduled",
+            syncStatus: "local",
+            visitType: "PT11",
+            createdAt: new Date(),
+            updatedAt: new Date(),
+        } as Appointment);
+
+        expect(await processAutoDischarges()).toBe(0);
+        expect((await db.patients.get(patientId))?.status).toBe("active");
     });
 
     it("does not discharge on an unrelated custom code", async () => {

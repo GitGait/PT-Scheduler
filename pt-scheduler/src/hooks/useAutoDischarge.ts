@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { appointmentDB, patientDB } from "../db/operations";
 import { usePatientStore } from "../stores/patientStore";
+import { recordUndo } from "../stores/undoStore";
 import { toLocalIsoDate } from "../utils/scheduling";
 import type { Appointment, BuiltInVisitTypeCode } from "../types";
 
@@ -11,6 +12,30 @@ const DISCHARGE_CODES: BuiltInVisitTypeCode[] = ["PT18", "PT19"];
 
 const COOLDOWN_KEY = "ptScheduler.lastAutoDischargeCheck";
 const COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+// Discharge visits that auto-discharge has already acted on. Each visit gets
+// one chance: if the therapist reactivates the patient afterwards, that choice
+// sticks instead of being reverted on the next 6-hourly run.
+const HANDLED_KEY = "ptScheduler.autoDischargeHandled";
+const HANDLED_KEEP_MS = 60 * 24 * 60 * 60 * 1000; // longer than the 28-day lookback
+
+function loadHandled(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(HANDLED_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveHandled(handled: Record<string, number>): void {
+  const cutoff = Date.now() - HANDLED_KEEP_MS;
+  const kept = Object.fromEntries(
+    Object.entries(handled).filter(([, at]) => typeof at === "number" && at >= cutoff)
+  );
+  localStorage.setItem(HANDLED_KEY, JSON.stringify(kept));
+}
 
 /**
  * Given an appointment date string (YYYY-MM-DD), return the Saturday of that week.
@@ -51,21 +76,51 @@ export async function processAutoDischarges(): Promise<number> {
   );
 
   let dischargedCount = 0;
+  const handled = loadHandled();
 
   for (const appt of dischargeAppointments) {
+    if (handled[appt.id]) continue;
+
     const saturday = getSaturdayOfWeek(appt.date);
     const saturdayStr = toLocalIsoDate(saturday);
 
     // Only discharge if today >= Saturday of that appointment's week
-    if (todayStr >= saturdayStr) {
-      const patient = await patientDB.get(appt.patientId);
-      if (patient && patient.status !== "discharged" && patient.status !== "for-other-pt") {
-        await usePatientStore.getState().discharge(appt.patientId);
-        dischargedCount++;
-      }
+    if (todayStr < saturdayStr) continue;
+
+    const patient = await patientDB.get(appt.patientId);
+    if (!patient) continue;
+
+    if (patient.status === "discharged" || patient.status === "for-other-pt") {
+      // Already handled by hand. Remember it, so a later reactivation sticks.
+      handled[appt.id] = Date.now();
+      continue;
+    }
+
+    // A visit booked after the discharge visit means the patient was
+    // readmitted (recert, new episode) — leave them active.
+    const laterVisit = (await appointmentDB.byPatient(appt.patientId)).some(
+      (other) =>
+        other.id !== appt.id &&
+        other.date > appt.date &&
+        (other.status === "scheduled" || other.status === "completed")
+    );
+    if (laterVisit) continue;
+
+    const previousStatus = patient.status;
+    await usePatientStore.getState().discharge(appt.patientId);
+    handled[appt.id] = Date.now();
+    if (!usePatientStore.getState().error) {
+      recordUndo({
+        kind: "patient",
+        patientId: appt.patientId,
+        before: { status: previousStatus },
+        after: { status: "discharged" },
+      });
+      dischargedCount++;
     }
   }
 
+  saveHandled(handled);
   return dischargedCount;
 }
 

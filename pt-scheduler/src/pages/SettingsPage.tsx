@@ -4,11 +4,14 @@ import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { VisitTypeSettingsCard } from "../components/settings/VisitTypeSettingsCard";
 import { initAuth, isSignedIn, signIn, signOut, getAccessToken, AUTH_STATE_CHANGED_EVENT } from "../api/auth";
-import { fetchPatientsFromSheet } from "../api/sheets";
+import { fetchPatientSnapshotFromSheet } from "../api/sheets";
 import { createCalendarEvent, listCalendars } from "../api/calendar";
 import { geocodeAddress } from "../api/geocode";
 import { reconcilePatientsFromSheetSnapshot } from "../db/patientSheetSync";
 import { db } from "../db/schema";
+import { syncQueueDB } from "../db/operations";
+import { REQUEST_SYNC_EVENT } from "../hooks/useSync";
+import type { SyncQueueItem } from "../types";
 import { env } from "../utils/env";
 import { getHomeBase, setHomeBase } from "../utils/scheduling";
 
@@ -58,6 +61,8 @@ export function SettingsPage() {
     const {
         isOnline,
         pendingCount,
+        failedCount,
+        lastSyncError,
         refreshPendingCount,
         spreadsheetId,
         calendarId,
@@ -89,9 +94,45 @@ export function SettingsPage() {
 
     const hasClientId = useMemo(() => Boolean(env.googleClientId), []);
 
+    const [failedItems, setFailedItems] = useState<SyncQueueItem[]>([]);
+    const [queueBusy, setQueueBusy] = useState(false);
+
     useEffect(() => {
         void refreshPendingCount();
     }, [refreshPendingCount]);
+
+    useEffect(() => {
+        if (failedCount === 0) {
+            setFailedItems([]);
+            return;
+        }
+        void syncQueueDB.getFailed().then(setFailedItems);
+    }, [failedCount]);
+
+    const handleRetryFailed = async () => {
+        setQueueBusy(true);
+        try {
+            await syncQueueDB.retryAll();
+            await refreshPendingCount();
+            window.dispatchEvent(new Event(REQUEST_SYNC_EVENT));
+        } finally {
+            setQueueBusy(false);
+        }
+    };
+
+    const handleDiscardFailed = async () => {
+        const confirmed = window.confirm(
+            `Discard ${failedCount} unsent change${failedCount === 1 ? "" : "s"}? They stay in the app but will not be sent to Google.`
+        );
+        if (!confirmed) return;
+        setQueueBusy(true);
+        try {
+            await syncQueueDB.discardFailed();
+            await refreshPendingCount();
+        } finally {
+            setQueueBusy(false);
+        }
+    };
 
     useEffect(() => {
         setSheetInput(spreadsheetId);
@@ -282,10 +323,11 @@ export function SettingsPage() {
         setStatusMessage(null);
 
         try {
-            const patients = await fetchPatientsFromSheet(nextSpreadsheetId);
+            const snapshot = await fetchPatientSnapshotFromSheet(nextSpreadsheetId);
             const syncResult = await reconcilePatientsFromSheetSnapshot(
                 nextSpreadsheetId,
-                patients
+                snapshot.patients,
+                { keepStatuses: snapshot.missingStatuses }
             );
 
             await loadAll();
@@ -618,7 +660,38 @@ export function SettingsPage() {
             </Card>
 
             <Card className="mb-4">
-                <CardHeader title="Sync Queue" subtitle={`${pendingCount} pending items`} />
+                <CardHeader
+                    title="Sync Queue"
+                    subtitle={`${pendingCount} pending${failedCount > 0 ? `, ${failedCount} failed` : ""}`}
+                />
+                {lastSyncError && (
+                    <p className="mt-3 text-sm text-[var(--color-event-red)]">
+                        Last sync problem: {lastSyncError}
+                    </p>
+                )}
+                {failedCount > 0 && (
+                    <div className="mt-3 space-y-2 rounded border border-[var(--color-event-red)] p-3">
+                        <p className="text-sm font-medium text-[var(--color-event-red)]">
+                            {failedCount} change{failedCount === 1 ? "" : "s"} could not be sent to Google
+                        </p>
+                        <ul className="space-y-1 text-xs text-[var(--color-text-secondary)]">
+                            {failedItems.slice(0, 10).map((item) => (
+                                <li key={item.id}>
+                                    {item.type} {item.entity}: {item.lastError ?? "Unknown error"}
+                                </li>
+                            ))}
+                            {failedItems.length > 10 && <li>…and {failedItems.length - 10} more</li>}
+                        </ul>
+                        <div className="flex flex-wrap gap-2">
+                            <Button size="sm" variant="primary" onClick={() => void handleRetryFailed()} disabled={queueBusy}>
+                                Retry all
+                            </Button>
+                            <Button size="sm" variant="secondary" onClick={() => void handleDiscardFailed()} disabled={queueBusy}>
+                                Discard
+                            </Button>
+                        </div>
+                    </div>
+                )}
                 {pendingCount > 0 ? (
                     <div className="mt-3 space-y-2">
                         <p className="text-sm text-[var(--color-text-secondary)]">Changes will sync when online</p>
@@ -626,9 +699,9 @@ export function SettingsPage() {
                             Refresh
                         </Button>
                     </div>
-                ) : (
+                ) : failedCount === 0 ? (
                     <p className="text-sm text-[var(--color-event-green)]">All changes synced</p>
-                )}
+                ) : null}
             </Card>
 
             {(statusMessage || statusError) && (

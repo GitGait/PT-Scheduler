@@ -143,6 +143,28 @@ export async function fetchPatientsFromSheet(
     spreadsheetId: string,
     range = getDefaultPatientsRange()
 ): Promise<Patient[]> {
+    return (await fetchPatientSnapshotFromSheet(spreadsheetId, range)).patients;
+}
+
+export interface PatientSheetSnapshot {
+    patients: Patient[];
+    /**
+     * Statuses whose tab (Discharge / For Other PT) could not be read. Local
+     * patients with these statuses must not be deleted by reconcile.
+     */
+    missingStatuses: Patient["status"][];
+}
+
+/**
+ * Like fetchPatientsFromSheet, but also reports which tabs were missing.
+ * Throws when the main Patients tab is missing (e.g. it was renamed), so a
+ * sync never reads that as "every patient was deleted".
+ */
+export async function fetchPatientSnapshotFromSheet(
+    spreadsheetId: string,
+    range = getDefaultPatientsRange()
+): Promise<PatientSheetSnapshot> {
+    const missingStatuses: Patient["status"][] = [];
     const token = await getAccessToken();
     if (!token) {
         throw new Error("Not authenticated");
@@ -154,7 +176,16 @@ export async function fetchPatientsFromSheet(
         sheetTitle: string,
         forcedStatus?: Patient["status"]
     ): Promise<void> => {
-        const rows = await fetchPatientSheetRows(spreadsheetId, token, sheetTitle, false);
+        const rows = await fetchSheetValuesOrMissing(spreadsheetId, token, toPatientRange(sheetTitle));
+        if (rows === null) {
+            if (!forcedStatus) {
+                throw new Error(
+                    `Couldn't find the "${sheetTitle}" tab in your Google Sheet. Patient sync is paused so no patients are removed. Rename the tab back to "${sheetTitle}".`
+                );
+            }
+            missingStatuses.push(forcedStatus);
+            return;
+        }
         if (rows.length < 2) {
             return;
         }
@@ -181,9 +212,12 @@ export async function fetchPatientsFromSheet(
     };
 
     if (range !== getDefaultPatientsRange()) {
-        const rows = await fetchPatientSheetRows(spreadsheetId, token, range, false);
+        const rows = await fetchSheetValuesOrMissing(spreadsheetId, token, toPatientRange(range));
+        if (rows === null) {
+            throw new Error(`Couldn't read "${range}" from your Google Sheet. Patient sync is paused.`);
+        }
         if (rows.length < 2) {
-            return [];
+            return { patients: [], missingStatuses };
         }
         const headers = rows[0];
         for (let i = 1; i < rows.length; i++) {
@@ -192,14 +226,14 @@ export async function fetchPatientsFromSheet(
                 allPatients.set(patient.id, patient);
             }
         }
-        return [...allPatients.values()];
+        return { patients: [...allPatients.values()], missingStatuses };
     }
 
     await loadTabPatients(PATIENTS_SHEET_TITLE);
     await loadTabPatients(DISCHARGE_SHEET_TITLE, "discharged");
     await loadTabPatients(FOR_OTHER_PT_SHEET_TITLE, "for-other-pt");
 
-    return [...allPatients.values()];
+    return { patients: [...allPatients.values()], missingStatuses };
 }
 
 /**
@@ -762,23 +796,24 @@ async function ensureSheetHeaders(
     }
 }
 
-async function fetchPatientSheetRows(
+/**
+ * Read a range. Returns `null` when the tab doesn't exist (400/404), so callers
+ * can tell "tab missing or renamed" apart from "tab is empty". Treating a
+ * missing tab as empty makes reconcile delete everything that came from it.
+ */
+async function fetchSheetValuesOrMissing(
     spreadsheetId: string,
     token: string,
-    sheetOrRange: string,
-    throwIfMissing = true
-): Promise<string[][]> {
-    const range = sheetOrRange.includes("!")
-        ? sheetOrRange
-        : `${sheetOrRange}!A:${toColumnLetter(DEFAULT_PATIENT_HEADERS.length)}`;
+    range: string
+): Promise<string[][] | null> {
     const fetchUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(range)}`;
     const response = await fetchWithTimeout(fetchUrl, {
         headers: { Authorization: `Bearer ${token}` },
     });
 
     if (!response.ok) {
-        if (!throwIfMissing && (response.status === 400 || response.status === 404)) {
-            return [];
+        if (response.status === 400 || response.status === 404) {
+            return null;
         }
         const fallback = `Sheets API error (${response.status})`;
         throw new Error(await getSheetsErrorMessage(response, fallback));
@@ -787,6 +822,26 @@ async function fetchPatientSheetRows(
     const raw = await response.json();
     const payload = parseWithSchema(sheetValuesSchema, raw, "Sheets values response");
     return payload.values ?? [];
+}
+
+function toPatientRange(sheetOrRange: string): string {
+    return sheetOrRange.includes("!")
+        ? sheetOrRange
+        : `${sheetOrRange}!A:${toColumnLetter(DEFAULT_PATIENT_HEADERS.length)}`;
+}
+
+async function fetchPatientSheetRows(
+    spreadsheetId: string,
+    token: string,
+    sheetOrRange: string,
+    throwIfMissing = true
+): Promise<string[][]> {
+    const rows = await fetchSheetValuesOrMissing(spreadsheetId, token, toPatientRange(sheetOrRange));
+    if (rows === null) {
+        if (!throwIfMissing) return [];
+        throw new Error(`Sheet tab not found: ${sheetOrRange}`);
+    }
+    return rows;
 }
 
 async function getSheetIdByTitle(
@@ -976,28 +1031,19 @@ function buildDayNoteRowForHeaders(headers: string[], note: DayNote): string[] {
     return row;
 }
 
+const DAY_NOTES_RANGE = `${DAY_NOTES_SHEET_TITLE}!A:G`;
+
 async function fetchDayNoteSheetRows(
     spreadsheetId: string,
     token: string,
     throwIfMissing = true
 ): Promise<string[][]> {
-    const range = `${DAY_NOTES_SHEET_TITLE}!A:G`;
-    const fetchUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(range)}`;
-    const response = await fetchWithTimeout(fetchUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-    });
-
-    if (!response.ok) {
-        if (!throwIfMissing && (response.status === 400 || response.status === 404)) {
-            return [];
-        }
-        const fallback = `Sheets API error (${response.status})`;
-        throw new Error(await getSheetsErrorMessage(response, fallback));
+    const rows = await fetchSheetValuesOrMissing(spreadsheetId, token, DAY_NOTES_RANGE);
+    if (rows === null) {
+        if (!throwIfMissing) return [];
+        throw new Error(`Sheet tab not found: ${DAY_NOTES_SHEET_TITLE}`);
     }
-
-    const raw = await response.json();
-    const payload = parseWithSchema(sheetValuesSchema, raw, "Sheets values response");
-    return payload.values ?? [];
+    return rows;
 }
 
 async function ensureDayNoteSheetExists(spreadsheetId: string, token: string): Promise<void> {
@@ -1031,13 +1077,17 @@ async function ensureDayNoteSheetHeaders(spreadsheetId: string, token: string): 
 /**
  * Fetch all day notes from the "Day Notes" tab of a Google Sheet.
  */
-export async function fetchDayNotesFromSheet(spreadsheetId: string): Promise<DayNote[]> {
+/** Returns `null` when the Day Notes tab is missing, so the caller skips reconcile. */
+export async function fetchDayNotesFromSheet(spreadsheetId: string): Promise<DayNote[] | null> {
     const token = await getAccessToken();
     if (!token) {
         throw new Error("Not authenticated");
     }
 
-    const rows = await fetchDayNoteSheetRows(spreadsheetId, token, false);
+    const rows = await fetchSheetValuesOrMissing(spreadsheetId, token, DAY_NOTES_RANGE);
+    if (rows === null) {
+        return null;
+    }
     if (rows.length < 2) {
         return [];
     }
