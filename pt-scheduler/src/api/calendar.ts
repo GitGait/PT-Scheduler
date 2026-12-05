@@ -32,6 +32,7 @@ interface CalendarEvent {
     extendedProperties?: {
         private?: Record<string, string>;
     };
+    status: "confirmed";
     start: { dateTime: string; timeZone: string };
     end: { dateTime: string; timeZone: string };
 }
@@ -63,7 +64,20 @@ const CALENDAR_METADATA_KEYS = {
 } as const;
 
 /**
- * Create a calendar event for an appointment.
+ * The Google event ID an appointment always gets. Google accepts IDs made of
+ * 0-9 and a-v, 5-1024 chars; a UUID without dashes fits. A fixed ID makes
+ * "create" safe to repeat: a retry after a timeout, or a create racing an
+ * update, hits the same event instead of adding a duplicate.
+ * Returns undefined for IDs that can't be used, so Google picks one.
+ */
+export function calendarEventIdForAppointment(appointmentId: string): string | undefined {
+    const candidate = `pts${appointmentId.toLowerCase().replace(/-/g, "")}`;
+    return /^[0-9a-v]{5,1024}$/.test(candidate) ? candidate : undefined;
+}
+
+/**
+ * Create a calendar event for an appointment. Safe to repeat: if the event
+ * already exists (even one deleted earlier), it is updated and restored.
  */
 export async function createCalendarEvent(
     calendarId: string,
@@ -77,6 +91,7 @@ export async function createCalendarEvent(
         throw new Error("Not authenticated");
     }
 
+    const fixedId = calendarEventIdForAppointment(appointment.id);
     const event = buildCalendarEvent(appointment, patientName, address, patientPhone);
 
     const url = `${CALENDAR_API_BASE}/calendars/${encodeURIComponent(calendarId)}/events`;
@@ -86,16 +101,23 @@ export async function createCalendarEvent(
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
         },
-        body: JSON.stringify(event),
+        body: JSON.stringify(fixedId ? { ...event, id: fixedId } : event),
     });
+
+    if (response.status === 409 && fixedId) {
+        // Already created by an earlier try (or deleted and now restored):
+        // overwrite it; status "confirmed" in the body un-deletes it.
+        await updateCalendarEvent(calendarId, fixedId, appointment, patientName, address, patientPhone);
+        return fixedId;
+    }
 
     if (!response.ok) {
         const fallback = `Calendar API error (${response.status})`;
         throw new Error(await getCalendarErrorMessage(response, fallback));
     }
 
-    const data = await response.json();
-    return data.id;
+    const data = await response.json() as { id?: string };
+    return data.id ?? fixedId ?? "";
 }
 
 /**
@@ -358,6 +380,7 @@ function buildCalendarEvent(
         extendedProperties: {
             private: privateMetadata,
         },
+        status: "confirmed",
         start: {
             dateTime: startDate.toISOString(),
             timeZone,

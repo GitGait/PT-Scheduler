@@ -1,0 +1,81 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("./auth", () => ({ getAccessToken: vi.fn(async () => "test-token") }));
+vi.mock("./request", () => ({ fetchWithTimeout: vi.fn() }));
+
+import { fetchWithTimeout } from "./request";
+import { calendarEventIdForAppointment, createCalendarEvent } from "./calendar";
+import type { Appointment } from "../types";
+
+const fetchMock = vi.mocked(fetchWithTimeout);
+
+const appointment: Appointment = {
+    id: "3f2b8c1e-9a4d-4e6f-b7a0-1c2d3e4f5a6b",
+    patientId: "patient-1",
+    date: "2026-12-07",
+    startTime: "09:00",
+    duration: 45,
+    status: "scheduled",
+    visitType: null,
+    syncStatus: "pending",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+};
+
+const expectedId = "pts3f2b8c1e9a4d4e6fb7a01c2d3e4f5a6b";
+
+function jsonResponse(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+    });
+}
+
+describe("calendarEventIdForAppointment", () => {
+    it("turns a UUID into a valid Google event ID", () => {
+        expect(calendarEventIdForAppointment(appointment.id)).toBe(expectedId);
+    });
+
+    it("returns undefined for IDs Google wouldn't accept", () => {
+        expect(calendarEventIdForAppointment("has_underscore!")).toBeUndefined();
+        expect(calendarEventIdForAppointment("WXYZ")).toBeUndefined();
+    });
+});
+
+describe("createCalendarEvent", () => {
+    beforeEach(() => {
+        fetchMock.mockReset();
+    });
+
+    it("sends the appointment's fixed event ID", async () => {
+        fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: expectedId }));
+
+        const id = await createCalendarEvent("cal", appointment, "Jane Doe");
+
+        expect(id).toBe(expectedId);
+        const [, init] = fetchMock.mock.calls[0];
+        const body = JSON.parse(String(init?.body)) as { id?: string; status?: string };
+        expect(body.id).toBe(expectedId);
+        expect(body.status).toBe("confirmed");
+    });
+
+    it("updates the existing event instead of failing when it already exists", async () => {
+        fetchMock
+            .mockResolvedValueOnce(jsonResponse(409, { error: { message: "The requested identifier already exists." } }))
+            .mockResolvedValueOnce(jsonResponse(200, { id: expectedId }));
+
+        const id = await createCalendarEvent("cal", appointment, "Jane Doe");
+
+        expect(id).toBe(expectedId);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const [url, init] = fetchMock.mock.calls[1];
+        expect(init?.method).toBe("PUT");
+        expect(String(url)).toContain(`/events/${expectedId}`);
+    });
+
+    it("still throws other errors", async () => {
+        fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "Backend Error" } }));
+
+        await expect(createCalendarEvent("cal", appointment, "Jane Doe")).rejects.toThrow("Backend Error");
+    });
+});
