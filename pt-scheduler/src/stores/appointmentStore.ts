@@ -216,7 +216,12 @@ export const useAppointmentStore = create<AppointmentState & AppointmentActions>
         set({ error: null });
         mutatingIds.add(id);
         const shouldSync = hasCalendarSyncConfigured();
-        const previous = get().appointments.find((a) => a.id === id);
+        // A visit moved from another week is no longer in the loaded list;
+        // read it from the database so undo still knows where it was.
+        const inState = get().appointments.some((a) => a.id === id);
+        const previous = inState
+            ? get().appointments.find((a) => a.id === id)
+            : await appointmentDB.get(id);
         const optimisticUpdatedAt = new Date();
         set((state) => ({
             appointments: state.appointments.map((a) =>
@@ -268,6 +273,16 @@ export const useAppointmentStore = create<AppointmentState & AppointmentActions>
             }
 
             await enqueueAppointmentSync("update", id);
+
+            // Show it right away where it landed instead of after the next reload.
+            if (!inState) {
+                const fresh = await appointmentDB.get(id);
+                if (fresh && fresh.status !== "on-hold") {
+                    set((state) => ({
+                        appointments: [...state.appointments.filter((a) => a.id !== id), fresh],
+                    }));
+                }
+            }
         } catch (err) {
             // Immediately remove from mutatingIds so loadByRange won't
             // re-apply the failed optimistic update during the 3-second window.

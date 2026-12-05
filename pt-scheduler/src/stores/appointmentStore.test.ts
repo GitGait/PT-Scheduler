@@ -164,6 +164,32 @@ describe("useAppointmentStore.update", () => {
         expect(state.appointments[0].startTime).toBe("09:00");
         expect(state.error).toBe("Update failed");
     });
+
+    it("moves a visit from another week: shows it where it landed and keeps undo", async () => {
+        const otherWeek: Appointment = {
+            id: "appt-far",
+            patientId: "patient-2",
+            date: "2026-02-01",
+            startTime: "08:00",
+            duration: 45,
+            status: "scheduled",
+            syncStatus: "synced",
+            visitType: null,
+            createdAt: new Date("2026-01-30T00:00:00.000Z"),
+            updatedAt: new Date("2026-01-30T00:00:00.000Z"),
+        };
+        mockGet
+            .mockResolvedValueOnce(otherWeek)
+            .mockResolvedValueOnce({ ...otherWeek, date: "2026-02-09", startTime: "11:00" });
+        mockUpdate.mockResolvedValue(1);
+
+        await useAppointmentStore.getState().update("appt-far", { date: "2026-02-09", startTime: "11:00" });
+
+        const moved = useAppointmentStore.getState().appointments.find((a) => a.id === "appt-far");
+        expect(moved).toMatchObject({ date: "2026-02-09", startTime: "11:00" });
+        const entry = useUndoStore.getState().entries.at(-1) as UndoUpdateEntry | undefined;
+        expect(entry?.before).toMatchObject({ date: "2026-02-01", startTime: "08:00" });
+    });
 });
 
 describe("undo recording", () => {

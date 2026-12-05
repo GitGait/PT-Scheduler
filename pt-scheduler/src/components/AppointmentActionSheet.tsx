@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, type ReactNode } from "react";
 import { Phone, MessageSquare, Navigation, Edit3, Move, Trash2, X, Copy, Check, PauseCircle, StickyNote, User } from "lucide-react";
-import type { Appointment, Patient } from "../types";
+import type { Appointment, AppointmentStatus, Patient } from "../types";
+import { VisitStatusPicker } from "./appointments/VisitStatusPicker";
 import { isPersonalEvent, getPersonalCategoryLabel } from "../utils/personalEventColors";
 import { ChipNoteEditor } from "./appointments/ChipNoteEditor";
 import { useChipNoteEditor } from "./appointments/useChipNoteEditor";
@@ -18,6 +19,8 @@ interface AppointmentActionSheetProps {
     onChipNote: (notes: string[], color?: string) => void;
     onPatientChipNote: (notes: string[], color?: string) => void;
     onDelete: () => void;
+    /** Mark the visit Done / Cancelled / No-show / Scheduled. */
+    onSetStatus?: (status: Exclude<AppointmentStatus, "on-hold">) => void;
 }
 
 const buildPhoneHref = (rawPhone?: string): string | null => {
@@ -63,6 +66,7 @@ export function AppointmentActionSheet({
     onChipNote,
     onPatientChipNote,
     onDelete,
+    onSetStatus,
 }: AppointmentActionSheetProps) {
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -294,6 +298,18 @@ export function AppointmentActionSheet({
 
                     {/* Divider */}
                     <div className="my-2 border-t border-[var(--color-border)]" />
+
+                    {!isPersonal && onSetStatus && (
+                        <div className="pb-2">
+                            <VisitStatusPicker
+                                status={appointment.status}
+                                onChange={(status) => {
+                                    onSetStatus(status);
+                                    onClose();
+                                }}
+                            />
+                        </div>
+                    )}
 
                     {/* Icon action bar */}
                     <div className="grid grid-cols-6 gap-1 px-1 pt-1">

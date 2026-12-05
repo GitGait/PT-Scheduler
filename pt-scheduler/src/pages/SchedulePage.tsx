@@ -24,6 +24,9 @@ import { AddAppointmentModal } from "../components/AddAppointmentModal";
 import { DayMapModal } from "../components/DayMapModal";
 import { useLocationData } from "../hooks/useLocationData";
 import { useWeekActions } from "../hooks/useWeekActions";
+import { usePlacementSource } from "../hooks/usePlacementSource";
+import { PlacementBanner } from "../components/appointments/PlacementBanner";
+import { VisitStatusTag } from "../components/appointments/VisitStatusPicker";
 import { deleteAppointmentWithSync } from "../stores/undoApply";
 import { beginUndoBatch, endUndoBatch, abortUndoBatch } from "../stores/undoStore";
 import type { Appointment } from "../types";
@@ -100,6 +103,11 @@ export function SchedulePage() {
     const [dragPreview, setDragPreview] = useState<{ date: string; startTime: string } | null>(null);
     const [moveAppointmentId, setMoveAppointmentId] = useState<string | null>(null);
     const [copyAppointmentId, setCopyAppointmentId] = useState<string | null>(null);
+    // The visit in move mode because it was just restored from hold (Cancel re-holds it).
+    const restoredFromHoldIdRef = useRef<string | null>(null);
+    useEffect(() => {
+        if (moveAppointmentId !== restoredFromHoldIdRef.current) restoredFromHoldIdRef.current = null;
+    }, [moveAppointmentId]);
     const [resizingAppointmentId, setResizingAppointmentId] = useState<string | null>(null);
     const [draftRenderById, setDraftRenderById] = useState<
         Record<string, { startMinutes: number; duration: number }>
@@ -272,14 +280,8 @@ export function SchedulePage() {
             .sort((a, b) => a.startTime.localeCompare(b.startTime));
     }, [appointments, selectedDate]);
 
-    const selectedMoveAppointment = useMemo(
-        () => appointments.find((apt) => apt.id === moveAppointmentId),
-        [appointments, moveAppointmentId]
-    );
-    const selectedCopyAppointment = useMemo(
-        () => appointments.find((apt) => apt.id === copyAppointmentId),
-        [appointments, copyAppointmentId]
-    );
+    const selectedMoveAppointment = usePlacementSource(moveAppointmentId, appointments);
+    const selectedCopyAppointment = usePlacementSource(copyAppointmentId, appointments);
     const draggingAppointment = useMemo(
         () => appointments.find((apt) => apt.id === draggingAppointmentId) ?? null,
         [appointments, draggingAppointmentId]
@@ -580,7 +582,8 @@ export function SchedulePage() {
     }, []);
 
     const moveAppointmentToSlot = async (appointmentId: string, date: string, startTime: string) => {
-        const existingAppointment = appointments.find((apt) => apt.id === appointmentId);
+        const existingAppointment = appointments.find((apt) => apt.id === appointmentId)
+            ?? (selectedMoveAppointment?.id === appointmentId ? selectedMoveAppointment : undefined);
         if (!existingAppointment) {
             return;
         }
@@ -602,7 +605,8 @@ export function SchedulePage() {
     };
 
     const copyAppointmentToSlot = async (appointmentId: string, date: string, startTime: string) => {
-        const source = appointments.find((apt) => apt.id === appointmentId);
+        const source = appointments.find((apt) => apt.id === appointmentId)
+            ?? (selectedCopyAppointment?.id === appointmentId ? selectedCopyAppointment : undefined);
         if (!source) return;
 
         // Inline scroll preservation so we can await the create
@@ -927,6 +931,17 @@ export function SchedulePage() {
         setActionSheetAppointmentId(appointmentId);
     };
 
+    // Cancel move/copy mode. A visit just restored from hold goes back on hold.
+    const cancelPlacement = () => {
+        const restoredId = restoredFromHoldIdRef.current;
+        restoredFromHoldIdRef.current = null;
+        if (restoredId && restoredId === moveAppointmentId) {
+            void putOnHold(restoredId, { record: false });
+        }
+        setMoveAppointmentId(null);
+        setCopyAppointmentId(null);
+    };
+
     const handleSlotClick = (date: string, startTime: string) => {
         if (suppressNextSlotClickRef.current) {
             return;
@@ -1063,6 +1078,7 @@ export function SchedulePage() {
     useEffect(() => {
         if (!pendingRestoreFromHoldId) return;
         // Enter move mode for the restored appointment
+        restoredFromHoldIdRef.current = pendingRestoreFromHoldId;
         setMoveAppointmentId(pendingRestoreFromHoldId);
         setPendingRestoreFromHoldId(null);
     }, [pendingRestoreFromHoldId, setPendingRestoreFromHoldId]);
@@ -1548,10 +1564,11 @@ export function SchedulePage() {
                 <div className="relative flex items-center gap-1.5">
                     <button
                         onClick={() => setIsDayMapOpen(true)}
-                        className="hidden sm:flex items-center gap-1.5 px-3 h-8 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-full text-xs font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] active:bg-[var(--color-primary-light)] transition-all disabled:opacity-50 shadow-sm"
+                        aria-label="Map Day"
+                        className="flex items-center gap-1.5 px-2.5 sm:px-3 h-8 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-full text-xs font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] hover:border-[var(--color-primary)] hover:text-[var(--color-primary)] active:bg-[var(--color-primary-light)] transition-all disabled:opacity-50 shadow-sm"
                     >
                         <Navigation className="w-3.5 h-3.5" />
-                        Map Day
+                        <span className="hidden sm:inline">Map Day</span>
                     </button>
                     <button
                         onClick={() => void handleClearWeek()}
@@ -1595,20 +1612,20 @@ export function SchedulePage() {
 
             {/* Info banner when moving (hide during active touch drag to prevent layout shift) */}
             {selectedMoveAppointment && !draggingAppointmentId && (
-                <div className="px-4 py-2 bg-[var(--color-primary-light)] border-b border-[var(--color-border)]">
-                    <p className="text-sm text-[var(--color-primary)]">
-                        Moving {getPatientName(selectedMoveAppointment.patientId, selectedMoveAppointment)}. Click a time slot to place it.
-                    </p>
-                </div>
+                <PlacementBanner
+                    mode="move"
+                    name={getPatientName(selectedMoveAppointment.patientId, selectedMoveAppointment)}
+                    onCancel={cancelPlacement}
+                />
             )}
 
             {/* Info banner when copying */}
             {selectedCopyAppointment && !draggingAppointmentId && (
-                <div className="px-4 py-2 bg-teal-50 dark:bg-teal-950 border-b border-[var(--color-border)]">
-                    <p className="text-sm text-teal-700 dark:text-teal-300">
-                        Copying {getPatientName(selectedCopyAppointment.patientId, selectedCopyAppointment)}. Click a time slot to place the copy.
-                    </p>
-                </div>
+                <PlacementBanner
+                    mode="copy"
+                    name={getPatientName(selectedCopyAppointment.patientId, selectedCopyAppointment)}
+                    onCancel={cancelPlacement}
+                />
             )}
 
             {weekActionMessage && (
@@ -1916,7 +1933,11 @@ export function SchedulePage() {
                                                             width: widthStyle,
                                                             background: chipGradient,
                                                             touchAction: 'auto',
-                                                            opacity: draggingAppointmentId === appointment.id ? 0.4 : undefined,
+                                                            opacity: draggingAppointmentId === appointment.id
+                                                                ? 0.4
+                                                                : appointment.status === "cancelled" || appointment.status === "no-show"
+                                                                    ? 0.5
+                                                                    : undefined,
                                                         }}
                                                         title={isPersonal
                                                             ? chipName
@@ -1942,6 +1963,7 @@ export function SchedulePage() {
                                                             <div className={`font-semibold truncate leading-[1.2] w-full overflow-hidden drop-shadow-sm ${
                                                                 isDayView ? 'text-[16px] min-h-[20px]' : 'text-[13px] min-h-[16px]'
                                                             }`}>
+                                                                {!isPersonal && <VisitStatusTag status={appointment.status} />}
                                                                 {chipName}
                                                             </div>
                                                             {chipSubtitle && (
@@ -2391,6 +2413,9 @@ export function SchedulePage() {
                         onPatientChipNote={(notes, color) => handlePatientChipNote(actionAppointment, notes, color)}
                         onDelete={() => {
                             void handleDeleteAppointment(actionAppointment);
+                        }}
+                        onSetStatus={(status) => {
+                            void update(actionSheetAppointmentId, { status }).then(triggerSync);
                         }}
                     />
                 );
