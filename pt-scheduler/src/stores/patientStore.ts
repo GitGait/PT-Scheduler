@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { Patient, PatientStatus } from "../types";
 import { appointmentDB, patientDB, syncQueueDB } from "../db/operations";
 import { useSyncStore } from "./syncStore";
-import { enqueueAppointmentSync, type MutationOptions } from "./appointmentStore";
+import { enqueueAppointmentSync, useAppointmentStore, type MutationOptions } from "./appointmentStore";
 import { recordUndo, undoValuesEqual, type PatientPatch } from "./undoStore";
 
 interface PatientState {
@@ -21,7 +21,11 @@ interface PatientActions {
     discharge: (id: string) => Promise<void>;
     markForOtherPt: (id: string) => Promise<void>;
     reactivate: (id: string) => Promise<void>;
-    delete: (id: string) => Promise<void>;
+    /**
+     * Delete a patient. With `deleteVisits`, their appointments go too (also
+     * removed from Google Calendar); otherwise they stay as "Unknown Patient".
+     */
+    delete: (id: string, opts?: { deleteVisits?: boolean }) => Promise<void>;
     clearError: () => void;
 }
 
@@ -234,9 +238,21 @@ export const usePatientStore = create<PatientState & PatientActions>((set, get) 
         }
     },
 
-    delete: async (id: string) => {
+    delete: async (id: string, opts?: { deleteVisits?: boolean }) => {
         set({ error: null });
         try {
+            if (opts?.deleteVisits) {
+                const visits = await appointmentDB.byPatient(id);
+                const deleteAppointment = useAppointmentStore.getState().delete;
+                // No undo for these: the patient delete itself can't be undone,
+                // so restoring a visit would bring back an orphan.
+                for (const visit of visits) {
+                    await deleteAppointment(visit.id, { record: false });
+                }
+                useAppointmentStore.setState((state) => ({
+                    onHoldAppointments: state.onHoldAppointments.filter((a) => a.patientId !== id),
+                }));
+            }
             await patientDB.delete(id);
             await enqueuePatientSync("delete", id);
             set((state) => ({

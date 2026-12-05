@@ -17,6 +17,7 @@ import { firstMeaningfulNoteLine, meaningfulNoteLines } from "../utils/chipNoteT
 import { beginUndoBatch, endUndoBatch, abortUndoBatch } from "../stores/undoStore";
 import { AppointmentTimingFields } from "./appointments/AppointmentTimingFields";
 import { isValidQuarterHour } from "../utils/scheduling";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 interface AppointmentDetailModalProps {
     appointment: Appointment;
@@ -66,6 +67,8 @@ export function AppointmentDetailModal({
 
     const isPersonal = isPersonalEvent(appointment);
     const initializedRef = useRef(false);
+    const [baselineToken, setBaselineToken] = useState(0);
+    const [baselineSnapshot, setBaselineSnapshot] = useState<string | null>(null);
 
     // The chip banners the note's lines that aren't import boilerplate, as many
     // as the chip's height allows, so echo those back while the user types.
@@ -114,6 +117,8 @@ export function AppointmentDetailModal({
         setPersonalCategory(appointment.personalCategory || "other");
         setError(null);
         setSuccessMessage(null);
+        // Capture the "unchanged" snapshot on the render these values land in.
+        setBaselineToken((token) => token + 1);
         setSiblingCount(0);
         setApplyAddressToAll(false);
         setConfirmingDelete(null);
@@ -131,17 +136,51 @@ export function AppointmentDetailModal({
         }
     }, [patient, appointment, isOpen]);
 
+    // Everything the form can change before Save. The chip-note list is local
+    // until Save too, so it counts.
+    const formSnapshot = JSON.stringify({
+        fullName,
+        phoneNumbers,
+        address,
+        nicknames,
+        facilityName,
+        patientNotes,
+        visitType,
+        altContacts,
+        personalTitle,
+        personalAddress,
+        personalCategory,
+        visitDate,
+        startTime,
+        duration,
+        chipNotes: chipNoteEditor.notes,
+        newChipNote: chipNoteEditor.newNoteText,
+        chipColor: chipNoteEditor.selectedColor,
+        chipApplyToAll: chipNoteEditor.applyToAll,
+    });
+
+    useEffect(() => {
+        if (baselineToken > 0) setBaselineSnapshot(formSnapshot);
+        // Only when a new open's values land, not on every keystroke.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [baselineToken]);
+
+    const isDirty = isOpen && baselineSnapshot !== null && formSnapshot !== baselineSnapshot;
+    // Backdrop, X, Escape and phone Back ask before dropping edits; the
+    // footer Cancel is deliberate and closes straight away.
+    const { requestClose } = useUnsavedChangesGuard({ open: isOpen, isDirty, onDiscard: onClose });
+
     // Close on Escape key
     useEffect(() => {
         if (!isOpen) return;
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === "Escape") {
-                onClose();
+                requestClose();
             }
         };
         document.addEventListener("keydown", handleKeyDown);
         return () => document.removeEventListener("keydown", handleKeyDown);
-    }, [isOpen, onClose]);
+    }, [isOpen, requestClose]);
 
     // Track auto-close timer so it can be cleaned up
     const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -346,7 +385,7 @@ export function AppointmentDetailModal({
     return (
         <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/30"
-            onClick={onClose}
+            onClick={requestClose}
         >
             <div
                 role="dialog"
@@ -360,7 +399,7 @@ export function AppointmentDetailModal({
                         {isPersonal ? "Event Details" : "Appointment Details"}
                     </h2>
                     <button
-                        onClick={onClose}
+                        onClick={requestClose}
                         className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-[var(--color-surface-hover)]"
                         aria-label="Close"
                     >

@@ -250,3 +250,52 @@ describe("usePatientStore.update — calendar refresh fan-out", () => {
         expect(enqueuedAppointmentIds()).toEqual(["a1"]);
     });
 });
+
+describe("usePatientStore.delete — visits", () => {
+    const seedVisit = (patientId: string, date: string) =>
+        db.appointments.add({
+            id: `apt-${patientId}-${date}`,
+            patientId,
+            date,
+            startTime: "09:00",
+            duration: 60,
+            status: "scheduled",
+            syncStatus: "local",
+            createdAt: new Date(),
+            updatedAt: new Date(),
+        } as Appointment);
+
+    beforeEach(async () => {
+        await db.patients.clear();
+        await db.appointments.clear();
+        vi.clearAllMocks();
+        __resetUndoModuleState();
+        useUndoStore.setState({ entries: [] });
+        usePatientStore.setState({ patients: [], loading: false, error: null, searchQuery: "" });
+    });
+
+    it("keeps the patient's visits by default", async () => {
+        const id = await patientDB.add(basePatient);
+        await seedVisit(id, "2026-12-08");
+
+        await usePatientStore.getState().delete(id);
+
+        expect(await patientDB.get(id)).toBeUndefined();
+        expect(await db.appointments.where("patientId").equals(id).count()).toBe(1);
+    });
+
+    it("removes only that patient's visits with deleteVisits", async () => {
+        const id = await patientDB.add(basePatient);
+        const otherId = await patientDB.add({ ...basePatient, fullName: "Roe, Jane" });
+        await seedVisit(id, "2026-12-08");
+        await seedVisit(id, "2026-11-20");
+        await seedVisit(otherId, "2026-12-08");
+
+        await usePatientStore.getState().delete(id, { deleteVisits: true });
+
+        expect(await db.appointments.where("patientId").equals(id).count()).toBe(0);
+        expect(await db.appointments.where("patientId").equals(otherId).count()).toBe(1);
+        // No undo entries for an orphan-producing restore
+        expect(useUndoStore.getState().entries).toHaveLength(0);
+    });
+});

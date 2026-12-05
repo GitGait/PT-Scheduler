@@ -7,6 +7,8 @@ import { AlternateContactsEditor, cleanAlternateContacts } from "../components/u
 import type { Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
 import { Phone, Navigation, Edit2, X, Trash2, Mail } from "lucide-react";
+import { confirmPatientDelete } from "../utils/patientName";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 interface EditFormData {
     fullName: string;
@@ -28,6 +30,19 @@ export function PatientDetailPage() {
     const [formData, setFormData] = useState<EditFormData | null>(null);
     const [formError, setFormError] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState(false);
+    // The form as it was when editing started, to tell real edits apart.
+    const [editBaseline, setEditBaseline] = useState<string | null>(null);
+
+    const isEditDirty = isEditing && formData !== null && JSON.stringify(formData) !== editBaseline;
+    // The header X and phone Back ask before dropping edits.
+    const { requestClose: requestCancelEdit } = useUnsavedChangesGuard({
+        open: isEditing,
+        isDirty: isEditDirty,
+        onDiscard: () => {
+            setFormError(null);
+            setIsEditing(false);
+        },
+    });
 
     useEffect(() => {
         loadAll();
@@ -76,7 +91,7 @@ export function PatientDetailPage() {
     };
 
     const handleStartEdit = () => {
-        setFormData({
+        const initial: EditFormData = {
             fullName: patient.fullName,
             nicknames: patient.nicknames.join(", "),
             phoneNumbers: patient.phoneNumbers.length > 0
@@ -87,14 +102,11 @@ export function PatientDetailPage() {
             facilityName: patient.facilityName || "",
             notes: patient.notes,
             status: patient.status,
-        });
+        };
+        setFormData(initial);
+        setEditBaseline(JSON.stringify(initial));
         setFormError(null);
         setIsEditing(true);
-    };
-
-    const handleCancelEdit = () => {
-        setFormError(null);
-        setIsEditing(false);
     };
 
     const handleInputChange = (field: keyof EditFormData, value: EditFormData[keyof EditFormData]) => {
@@ -146,13 +158,11 @@ export function PatientDetailPage() {
     };
 
     const handleDelete = async () => {
-        const confirmed = window.confirm(
-            `Are you sure you want to delete ${patient.fullName}? This cannot be undone.`
-        );
+        const { confirmed, deleteVisits } = await confirmPatientDelete(patient);
         if (!confirmed) return;
 
         try {
-            await deletePatient(patient.id);
+            await deletePatient(patient.id, { deleteVisits });
             navigate("/patients");
         } catch (err) {
             setFormError(err instanceof Error ? err.message : "Failed to delete patient.");
@@ -171,7 +181,7 @@ export function PatientDetailPage() {
                 <div className="bg-[var(--color-surface)] p-4 border-b border-[var(--color-border)] sticky top-0 z-10">
                     <div className="flex items-center justify-between">
                         <button
-                            onClick={handleCancelEdit}
+                            onClick={requestCancelEdit}
                             className="text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
                             aria-label="Cancel editing"
                         >

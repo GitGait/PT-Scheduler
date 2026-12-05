@@ -7,6 +7,7 @@ import { geocodeAddress } from "../api/geocode";
 import { matchPatient, normalizeNameForMatch, type MatchCandidate, type MatchTier } from "../utils/matching";
 import { usePatientStore, useAppointmentStore, useScheduleStore } from "../stores";
 import { runWithoutUndo } from "../stores/undoStore";
+import { appointmentDB } from "../db/operations";
 import type { BuiltInVisitTypeCode, ExtractedAppointment, Patient, VisitType } from "../types";
 import {
     isPlausibleVisitTypeCode,
@@ -23,6 +24,9 @@ import {
     FileText,
     UserPlus,
     Calendar,
+    Pencil,
+    SkipForward,
+    Undo2,
 } from "lucide-react";
 import { startOfWeek, addDays, format } from "date-fns";
 
@@ -34,6 +38,15 @@ interface OCRResult extends ExtractedAppointment {
     confirmed: boolean;
     alternatives: { id: string; name: string; confidence: number }[];
     isMatching: boolean;
+    /** Left out of the import by the user. */
+    skipped?: boolean;
+    /** Import even though the patient already has a visit that day. */
+    importDuplicate?: boolean;
+}
+
+/** Key for "this patient already has a visit on this date". */
+function visitKey(patientId: string, date: string): string {
+    return `${patientId}|${date}`;
 }
 
 import { getHomeBase, calculateMilesBetweenCoordinates } from "../utils/scheduling";
@@ -63,6 +76,10 @@ export function ScanPage() {
     const [isImporting, setIsImporting] = useState(false);
     const [importSuccess, setImportSuccess] = useState<number | null>(null);
     const [importRouteMessage, setImportRouteMessage] = useState<string | null>(null);
+    // Off by default: re-ordering replaces the scanned times with a 9:00 start.
+    const [reorderByRoute, setReorderByRoute] = useState(false);
+    // Start time of each matched patient's existing visit, keyed by visitKey.
+    const [existingVisitTimes, setExistingVisitTimes] = useState<Record<string, string>>({});
 
     // Target week picker — defaults to next Monday
     const getNextMonday = () => {
@@ -89,6 +106,42 @@ export function ScanPage() {
     useEffect(() => {
         loadPatients();
     }, [loadPatients]);
+
+    // Re-scanning the same week used to import every visit a second time.
+    // Look up each matched patient's existing visits so the review can flag them.
+    const matchedPatientIdsKey = useMemo(
+        () => [...new Set(results.map((r) => r.matchedPatientId).filter((id): id is string => Boolean(id)))].sort().join(","),
+        [results]
+    );
+    useEffect(() => {
+        if (!matchedPatientIdsKey) {
+            setExistingVisitTimes({});
+            return;
+        }
+        let cancelled = false;
+        void (async () => {
+            const next: Record<string, string> = {};
+            for (const patientId of matchedPatientIdsKey.split(",")) {
+                try {
+                    const visits = await appointmentDB.byPatient(patientId);
+                    for (const visit of visits) {
+                        if (visit.status === "cancelled") continue;
+                        const key = visitKey(patientId, visit.date);
+                        if (!next[key] || visit.startTime < next[key]) next[key] = visit.startTime;
+                    }
+                } catch {
+                    // Unknown is treated as "no existing visit".
+                }
+            }
+            if (!cancelled) setExistingVisitTimes(next);
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [matchedPatientIdsKey, importSuccess]);
+
+    const existingVisitTimeFor = (result: OCRResult): string | undefined =>
+        result.matchedPatientId ? existingVisitTimes[visitKey(result.matchedPatientId, result.date)] : undefined;
 
     const patientCandidates: MatchCandidate[] = useMemo(() => patients.map((p) => ({
         id: p.id,
@@ -413,6 +466,23 @@ export function ScanPage() {
         );
     };
 
+    // Re-open a confirmed (or auto) match so a different patient can be picked.
+    const handleChangeMatch = (index: number) => {
+        setResults((prev) =>
+            prev.map((r, i) => (i === index ? { ...r, confirmed: false, skipped: false } : r))
+        );
+    };
+
+    const handleSetSkipped = (index: number, skipped: boolean) => {
+        setResults((prev) =>
+            prev.map((r, i) =>
+                i === index
+                    ? { ...r, skipped, confirmed: skipped ? false : Boolean(r.matchedPatientId) }
+                    : r
+            )
+        );
+    };
+
     const handleSelectPatient = (index: number, patientId: string, patientName: string) => {
         setResults((prev) =>
             prev.map((r, i) =>
@@ -431,7 +501,7 @@ export function ScanPage() {
     };
 
     const handleImportConfirmed = async () => {
-        const confirmedResults = results.filter((r) => r.confirmed);
+        const confirmedResults = results.filter((r) => r.confirmed && !r.skipped);
         const regularResults = confirmedResults.filter(
             (r) => normalizeVisitType(r.visitType) !== NOMNC_CODE
         );
@@ -447,6 +517,7 @@ export function ScanPage() {
         setIsImporting(true);
         setError(null);
 
+        let skippedDuplicates = 0;
         const importedAppointments: Array<{
             appointmentId: string;
             patientId: string;
@@ -480,6 +551,16 @@ export function ScanPage() {
 
             for (const result of regularResults) {
                 let patientId = result.matchedPatientId;
+
+                if (patientId && !result.importDuplicate) {
+                    const key = visitKey(patientId, result.date);
+                    // Already on the schedule, or a second read of the same
+                    // visit in this scan.
+                    if (existingVisitTimes[key] || importedMap.has(`${patientId}-${result.date}`)) {
+                        skippedDuplicates += 1;
+                        continue;
+                    }
+                }
 
                 // If no matched patient, create a new one from the OCR name
                 if (!patientId) {
@@ -572,10 +653,18 @@ export function ScanPage() {
                 }
             }
 
+                if (!reorderByRoute) return null;
                 return await optimizeImportedAppointments(importedAppointments);
             });
 
-            if (optimization.optimizedDays > 0) {
+            const duplicateNote =
+                skippedDuplicates > 0
+                    ? ` Skipped ${skippedDuplicates} visit${skippedDuplicates === 1 ? "" : "s"} already on the schedule.`
+                    : "";
+
+            if (!optimization) {
+                setImportRouteMessage(`Kept the scanned times.${duplicateNote}`);
+            } else if (optimization.optimizedDays > 0) {
                 const messageParts = [
                     `Auto-optimized ${optimization.optimizedDays} day${
                         optimization.optimizedDays === 1 ? "" : "s"
@@ -588,16 +677,16 @@ export function ScanPage() {
                         } kept original relative order (missing coordinates).`
                     );
                 }
-                setImportRouteMessage(messageParts.join(" "));
+                setImportRouteMessage(messageParts.join(" ") + duplicateNote);
             } else if (optimization.unresolvedStops > 0) {
                 setImportRouteMessage(
                     `Could not fully optimize route order for ${optimization.unresolvedStops} stop${
                         optimization.unresolvedStops === 1 ? "" : "s"
-                    } due to missing coordinates.`
+                    } due to missing coordinates.${duplicateNote}`
                 );
             } else {
                 setImportRouteMessage(
-                    "Imported appointments kept their original order for each day."
+                    `Imported appointments kept their original order for each day.${duplicateNote}`
                 );
             }
 
@@ -614,7 +703,7 @@ export function ScanPage() {
                 window.dispatchEvent(new Event("pt-scheduler:appointments-synced"));
             }
 
-            setImportSuccess(regularResults.length);
+            setImportSuccess(importedAppointments.length);
             setResults([]);
         } catch (err) {
             setError(err instanceof Error ? err.message : "Failed to import appointments.");
@@ -623,8 +712,14 @@ export function ScanPage() {
         }
     };
 
-    const confirmedCount = results.filter((r) => r.confirmed).length;
-    const pendingCount = results.filter((r) => !r.confirmed && r.tier !== "auto").length;
+    const confirmedCount = results.filter((r) => r.confirmed && !r.skipped).length;
+    const pendingCount = results.filter((r) => !r.confirmed && !r.skipped).length;
+    const skippedCount = results.filter((r) => r.skipped).length;
+    // Confirmed rows that the import will pass over as already scheduled.
+    const duplicateSkipCount = results.filter(
+        (r) => r.confirmed && !r.skipped && !r.importDuplicate && existingVisitTimeFor(r)
+    ).length;
+    const importCount = confirmedCount - duplicateSkipCount;
 
     const getTierBadge = (tier: MatchTier, confidence: number) => {
         const styles = {
@@ -801,10 +896,31 @@ export function ScanPage() {
                         </h2>
                         <div className="text-sm text-[var(--color-text-secondary)]">
                             {confirmedCount} confirmed, {pendingCount} pending
+                            {skippedCount > 0 ? `, ${skippedCount} skipped` : ""}
                         </div>
                     </div>
 
-                    {results.map((result, index) => (
+                    {results.map((result, index) => {
+                        const existingTime = existingVisitTimeFor(result);
+                        if (result.skipped) {
+                            return (
+                                <Card key={index} className="opacity-60">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <span className="text-sm text-[var(--color-text-secondary)] line-through truncate">
+                                            {result.rawName} · {result.date} {result.time}
+                                        </span>
+                                        <button
+                                            onClick={() => handleSetSkipped(index, false)}
+                                            className="flex items-center gap-1 text-sm text-[var(--color-primary)] py-1.5 px-3 rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface-hover)]"
+                                        >
+                                            <Undo2 className="w-4 h-4" />
+                                            Don't skip
+                                        </button>
+                                    </div>
+                                </Card>
+                            );
+                        }
+                        return (
                         <Card key={index} className={result.confirmed ? "border-l-4 border-l-green-600" : ""}>
                             <div className="flex items-start justify-between gap-3">
                                 <div className="flex-1 min-w-0">
@@ -848,6 +964,16 @@ export function ScanPage() {
                                     <span className="text-sm text-[var(--color-text-primary)]">
                                         Matched: <span className="font-medium">{result.matchedPatientName}</span>
                                     </span>
+                                    {result.confirmed && (
+                                        <button
+                                            onClick={() => handleChangeMatch(index)}
+                                            className="flex items-center gap-1 text-sm text-[var(--color-primary)] py-1 px-2 rounded-lg hover:bg-[var(--color-surface)]"
+                                            aria-label="Change match"
+                                        >
+                                            <Pencil className="w-3.5 h-3.5" />
+                                            Change
+                                        </button>
+                                    )}
                                     {!result.confirmed && (
                                         <div className="flex gap-2">
                                             <button
@@ -866,6 +992,22 @@ export function ScanPage() {
                                             </button>
                                         </div>
                                     )}
+                                </div>
+                            )}
+
+                            {result.confirmed && !result.matchedPatientId && (
+                                <div className="mt-3 p-2 bg-[var(--color-surface-hover)] rounded flex items-center justify-between">
+                                    <span className="text-sm text-[var(--color-text-primary)]">
+                                        Will add as a <span className="font-medium">new patient</span>
+                                    </span>
+                                    <button
+                                        onClick={() => handleChangeMatch(index)}
+                                        className="flex items-center gap-1 text-sm text-[var(--color-primary)] py-1 px-2 rounded-lg hover:bg-[var(--color-surface)]"
+                                        aria-label="Change match"
+                                    >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                        Change
+                                    </button>
                                 </div>
                             )}
 
@@ -936,14 +1078,65 @@ export function ScanPage() {
                                 </div>
                             )}
 
+                            {existingTime && !result.isMatching && (
+                                <div className="mt-2 text-sm text-amber-700 dark:text-amber-400 flex items-start gap-1">
+                                    <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                                    <span className="flex-1">
+                                        {result.importDuplicate
+                                            ? `Already has a visit this day at ${existingTime} — will be added anyway.`
+                                            : `Already on the schedule this day at ${existingTime} — won't be imported again.`}
+                                    </span>
+                                    <button
+                                        onClick={() =>
+                                            setResults((prev) =>
+                                                prev.map((r, i) =>
+                                                    i === index ? { ...r, importDuplicate: !r.importDuplicate } : r
+                                                )
+                                            )
+                                        }
+                                        className="underline flex-shrink-0"
+                                    >
+                                        {result.importDuplicate ? "Don't add" : "Add anyway"}
+                                    </button>
+                                </div>
+                            )}
+
                             {result.uncertain && (
                                 <p className="text-amber-600 dark:text-amber-400 text-sm mt-2 flex items-center gap-1">
                                     <AlertCircle className="w-4 h-4" />
                                     Low OCR confidence - please verify
                                 </p>
                             )}
+
+                            {!result.isMatching && (
+                                <div className="mt-2 flex justify-end">
+                                    <button
+                                        onClick={() => handleSetSkipped(index, true)}
+                                        className="flex items-center gap-1 text-sm text-[var(--color-text-secondary)] py-1 px-2 rounded-lg hover:bg-[var(--color-surface-hover)]"
+                                    >
+                                        <SkipForward className="w-4 h-4" />
+                                        Skip this visit
+                                    </button>
+                                </div>
+                            )}
                         </Card>
-                    ))}
+                        );
+                    })}
+
+                    <label className="flex items-start gap-2 pt-2 text-sm text-[var(--color-text-primary)]">
+                        <input
+                            type="checkbox"
+                            checked={reorderByRoute}
+                            onChange={(e) => setReorderByRoute(e.target.checked)}
+                            className="mt-0.5"
+                        />
+                        <span>
+                            Re-order each day by distance
+                            <span className="block text-xs text-[var(--color-text-secondary)]">
+                                Farthest first, starting at 9:00. Replaces the scanned times.
+                            </span>
+                        </span>
+                    </label>
 
                     {/* Import button */}
                     <div className="flex gap-3 pt-4">
@@ -961,11 +1154,11 @@ export function ScanPage() {
                             variant="primary"
                             className="flex-1"
                             onClick={handleImportConfirmed}
-                            disabled={confirmedCount === 0 || isImporting}
+                            disabled={importCount === 0 || isImporting}
                         >
                             {isImporting
                                 ? "Importing..."
-                                : `Import ${confirmedCount} Appointment${confirmedCount !== 1 ? "s" : ""}`}
+                                : `Import ${importCount} Appointment${importCount !== 1 ? "s" : ""}`}
                         </Button>
                     </div>
                 </div>

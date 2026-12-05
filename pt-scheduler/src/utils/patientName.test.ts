@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatPatientDisplayName } from "./patientName";
+import { formatPatientDisplayName, describeVisitsForDelete } from "./patientName";
 
 describe("formatPatientDisplayName", () => {
     it("returns the full name when there are no nicknames", () => {
@@ -44,5 +44,25 @@ describe("formatPatientDisplayName", () => {
         expect(formatPatientDisplayName({ fullName: "Janet Doe", nicknames: ["Jan"] })).toBe(
             '"Jan" Janet Doe'
         );
+    });
+});
+
+describe("describeVisitsForDelete", () => {
+    it("returns null when the patient has no visits", () => {
+        expect(describeVisitsForDelete("Ann Lee", [], "2026-12-04")).toBeNull();
+    });
+
+    it("counts all visits and the upcoming ones", () => {
+        const text = describeVisitsForDelete(
+            "Ann Lee",
+            ["2026-11-30", "2026-12-04", "2026-12-08"],
+            "2026-12-04"
+        );
+        expect(text).toContain("Ann Lee has 3 visits on the schedule (2 today or later)");
+    });
+
+    it("omits the upcoming note when every visit is past", () => {
+        const text = describeVisitsForDelete("Ann Lee", ["2026-11-30"], "2026-12-04");
+        expect(text).toContain("has 1 visit on the schedule.");
     });
 });

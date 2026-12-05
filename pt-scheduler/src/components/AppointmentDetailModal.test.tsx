@@ -216,3 +216,32 @@ describe("AppointmentDetailModal — date, time and length", () => {
         );
     });
 });
+
+describe("AppointmentDetailModal — unsaved changes", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("closes straight away when nothing was edited", () => {
+        const confirmSpy = vi.spyOn(window, "confirm");
+        const handlers = renderModal();
+
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+        expect(confirmSpy).not.toHaveBeenCalled();
+        expect(handlers.onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks before dropping edits, and stays open when declined", () => {
+        const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+        const handlers = renderModal();
+
+        fireEvent.change(screen.getByDisplayValue("123 Main St"), { target: { value: "9 Elm St" } });
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+        expect(confirmSpy).toHaveBeenCalledTimes(1);
+        expect(handlers.onClose).not.toHaveBeenCalled();
+
+        confirmSpy.mockReturnValue(true);
+        fireEvent.keyDown(document, { key: "Escape" });
+        expect(handlers.onClose).toHaveBeenCalledTimes(1);
+    });
+});

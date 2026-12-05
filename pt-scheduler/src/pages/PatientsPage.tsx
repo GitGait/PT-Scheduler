@@ -20,6 +20,8 @@ import type { Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
 import { AlternateContactsEditor, cleanAlternateContacts } from "../components/ui/AlternateContactsEditor";
 import { PERSONAL_PATIENT_ID } from "../utils/personalEventColors";
+import { confirmPatientDelete } from "../utils/patientName";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 type PatientTab = "current" | "for-other-pt" | "discharged";
 
@@ -241,13 +243,11 @@ export function PatientsPage() {
     };
 
     const handleQuickDelete = async (patient: Patient) => {
-        const confirmed = window.confirm(
-            `Are you sure you want to delete ${patient.fullName}? This cannot be undone.`
-        );
+        const { confirmed, deleteVisits } = await confirmPatientDelete(patient);
         if (!confirmed) return;
         setBusyPatientId(patient.id);
         try {
-            await deletePatient(patient.id);
+            await deletePatient(patient.id, { deleteVisits });
             showQuickMessage(`Deleted ${patient.fullName}.`);
         } catch (err) {
             showQuickWarning(
@@ -270,6 +270,16 @@ export function PatientsPage() {
         setIntakeText("");
         setIsAddOpen(false);
     };
+
+    const isAddFormDirty =
+        intakeText.trim() !== "" || JSON.stringify(formData) !== JSON.stringify(emptyForm);
+    // Backdrop, X, Escape and phone Back ask before dropping a half-typed
+    // patient; Cancel is deliberate and closes straight away.
+    const { requestClose: requestCloseAdd } = useUnsavedChangesGuard({
+        open: isAddOpen,
+        isDirty: isAddFormDirty,
+        onDiscard: handleCloseAdd,
+    });
 
     const handleInputChange = (field: keyof PatientFormData, value: PatientFormData[keyof PatientFormData]) => {
         setFormData((prev) => ({ ...prev, [field]: value }));
@@ -802,7 +812,7 @@ export function PatientsPage() {
                     onMouseDown={(e) => { backdropMouseDownRef.current = e.target; }}
                     onClick={(e) => {
                         if (e.target === e.currentTarget && backdropMouseDownRef.current === e.currentTarget) {
-                            handleCloseAdd();
+                            requestCloseAdd();
                         }
                     }}
                 >
@@ -812,7 +822,8 @@ export function PatientsPage() {
                         <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--color-border)] shrink-0">
                             <h2 className="text-lg font-medium text-[var(--color-text-primary)]">Add Patient</h2>
                             <button
-                                onClick={handleCloseAdd}
+                                onClick={requestCloseAdd}
+                                aria-label="Close"
                                 className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-[var(--color-surface-hover)]"
                             >
                                 <X className="w-5 h-5 text-[var(--color-text-secondary)]" />

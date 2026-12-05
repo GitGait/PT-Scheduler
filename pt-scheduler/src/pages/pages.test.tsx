@@ -177,7 +177,7 @@ describe("PatientsPage quick card actions", () => {
 
         confirmSpy.mockReturnValue(true);
         fireEvent.click(screen.getByRole("button", { name: "Delete Jane Doe" }));
-        await waitFor(() => expect(patientStoreState.delete).toHaveBeenCalledWith("p1"));
+        await waitFor(() => expect(patientStoreState.delete).toHaveBeenCalledWith("p1", { deleteVisits: false }));
     });
 
     it("Discharged tab shows Reactivate instead of Discharge", async () => {
