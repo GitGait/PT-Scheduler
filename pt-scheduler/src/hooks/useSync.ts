@@ -35,6 +35,7 @@ import type { CalendarSyncedEvent } from "../api/calendar";
 import type { Appointment, AppointmentStatus, SyncQueueItem, VisitType } from "../types";
 import { isPlausibleVisitTypeCode } from "../utils/visitTypeCodes";
 import { PERSONAL_PATIENT_ID, parsePersonalCategory } from "../utils/personalEventColors";
+import { undoValuesEqual } from "../stores/undoStore";
 
 const MAX_BATCH_SIZE = 5;
 const BATCH_DELAY_MS = 2500;
@@ -314,20 +315,26 @@ export function useSync(config: SyncConfig | null) {
 
                 const appointmentRecord = buildAppointmentRecord(event, appointmentId, patientId, existing);
 
-                if (existing) {
-                    await db.appointments.update(appointmentId, appointmentRecord);
-                } else {
+                // Most pulls bring back exactly what is already here, so only
+                // write (and later reload the schedule) for real changes.
+                if (!existing) {
                     await db.appointments.add(appointmentRecord as unknown as Appointment);
+                    importedAny = true;
+                } else if (hasAppointmentChanges(existing, appointmentRecord)) {
+                    await db.appointments.update(appointmentId, appointmentRecord);
+                    importedAny = true;
                 }
-                importedAny = true;
 
-                await db.calendarEvents.put({
-                    id: event.googleEventId,
-                    appointmentId,
-                    googleEventId: event.googleEventId,
-                    calendarId: config.calendarId,
-                    lastSyncedAt: new Date(),
-                });
+                const mapping = await db.calendarEvents.get(event.googleEventId);
+                if (mapping?.appointmentId !== appointmentId || mapping.calendarId !== config.calendarId) {
+                    await db.calendarEvents.put({
+                        id: event.googleEventId,
+                        appointmentId,
+                        googleEventId: event.googleEventId,
+                        calendarId: config.calendarId,
+                        lastSyncedAt: new Date(),
+                    });
+                }
             }
 
             if (importedPatientsAny) {
@@ -591,6 +598,10 @@ export function useSync(config: SyncConfig | null) {
                 }
 
                 await refreshPendingCount();
+                // Pushed visits got a new sync status and event ID in the database.
+                if (pushedAppointmentIds.size > 0) {
+                    window.dispatchEvent(new Event(APPOINTMENTS_SYNCED_EVENT));
+                }
             } catch (err) {
                 console.error("Queue processing failed:", err);
                 setLastSyncError(err instanceof Error ? err.message : "Queue failed");
@@ -879,6 +890,13 @@ function getCalendarSyncWindow(): { timeMin: Date; timeMax: Date } {
     timeMax.setDate(timeMax.getDate() + CALENDAR_LOOKAHEAD_DAYS);
     timeMax.setHours(23, 59, 59, 999);
     return { timeMin, timeMax };
+}
+
+/** Whether a pulled record differs from the local visit (its timestamp aside). */
+function hasAppointmentChanges(existing: Appointment, pulled: Record<string, unknown>): boolean {
+    return Object.entries(pulled).some(
+        ([key, value]) => key !== "updatedAt" && !undoValuesEqual(existing[key as keyof Appointment], value)
+    );
 }
 
 /** Turn a Google Calendar event into the local appointment fields. */

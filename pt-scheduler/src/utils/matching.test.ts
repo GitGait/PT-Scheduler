@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchCandidate, matchPatient, type MatchCandidate } from "./matching";
+import { findPossibleDuplicates, matchCandidate, matchPatient, type MatchCandidate } from "./matching";
 
 describe("matchCandidate", () => {
   const candidates: MatchCandidate[] = [
@@ -231,5 +231,24 @@ describe("matchPatient certainty", () => {
   it("still matches a clear single patient automatically", async () => {
     const result = await match("SMITH, JOHN", [person("1", "John Smith"), person("2", "Jane Doe")]);
     expect(result).toMatchObject({ tier: "auto", confidence: 100 });
+  });
+});
+
+describe("findPossibleDuplicates", () => {
+  const p = (id: string, fullName: string): MatchCandidate => ({ id, fullName, nicknames: [] });
+  const patients = [p("rs", "Robert Smith"), p("rj", "Robert Jones"), p("mg", "Maria Garcia"), p("js", "John Smith")];
+  const ids = (name: string) => findPossibleDuplicates(name, patients).map((m) => m.id);
+
+  it.each([
+    ["robert smith", ["rs"]],
+    ["SMITH, BOB", ["rs"]],
+    ["Maria L. Garcia", ["mg"]],
+    ["Jon Smith", ["js"]],
+    ["Maria Gacria", ["mg"]],
+    ["Robert Miller", []],
+    ["Alice Smith", []],
+    ["Maria", []],
+  ])("%s", (name, expected) => {
+    expect(ids(name)).toEqual(expected);
   });
 });

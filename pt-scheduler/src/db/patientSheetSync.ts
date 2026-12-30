@@ -1,5 +1,6 @@
 import { db } from "./schema";
 import type { Patient, PatientStatus, SyncQueueItem } from "../types";
+import { splitEmailFromNotes } from "../utils/chipNoteText";
 
 const SHEET_PATIENT_IDS_KEY_PREFIX = "ptScheduler.sheetPatientIds.";
 
@@ -37,6 +38,8 @@ export async function reconcilePatientsFromSheetSnapshot(
             continue; // Skip — local version has unsaved changes
         }
         const patientToSave = { ...patient };
+        // Without an email column in the sheet, the notes line carries it.
+        patientToSave.email ||= splitEmailFromNotes(patient.notes).email || undefined;
         const existing = await db.patients.get(patient.id);
         if (existing) {
             // Preserve local-only fields that the sheet doesn't have

@@ -8,6 +8,7 @@ import type { Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
 import { Phone, Navigation, Edit2, X, Trash2, Mail } from "lucide-react";
 import { confirmPatientDelete } from "../utils/patientName";
+import { joinEmailToNotes, splitEmailFromNotes } from "../utils/chipNoteText";
 import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 interface EditFormData {
@@ -17,8 +18,27 @@ interface EditFormData {
     alternateContacts: AlternateContact[];
     address: string;
     facilityName: string;
+    email: string;
     notes: string;
     status: PatientStatus;
+}
+
+function toEditForm(patient: Patient): EditFormData {
+    // The email has its own field, so keep its copy out of the notes box.
+    const fromNotes = splitEmailFromNotes(patient.notes);
+    return {
+        fullName: patient.fullName,
+        nicknames: patient.nicknames.join(", "),
+        phoneNumbers: patient.phoneNumbers.length > 0
+            ? patient.phoneNumbers.map((pn) => ({ number: pn.number, label: pn.label ?? "" }))
+            : [{ number: "", label: "" }],
+        alternateContacts: patient.alternateContacts.map((c) => ({ ...c })),
+        address: patient.address,
+        facilityName: patient.facilityName || "",
+        email: patient.email || fromNotes.email,
+        notes: fromNotes.notes,
+        status: patient.status,
+    };
 }
 
 export function PatientDetailPage() {
@@ -30,6 +50,13 @@ export function PatientDetailPage() {
     const [formData, setFormData] = useState<EditFormData | null>(null);
     const [formError, setFormError] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState(false);
+    const [isStatusBusy, setIsStatusBusy] = useState(false);
+    const [statusMessage, setStatusMessage] = useState<{
+        patientId: string;
+        text: string;
+        isError?: boolean;
+        undo?: () => Promise<void>;
+    } | null>(null);
     // The form as it was when editing started, to tell real edits apart.
     const [editBaseline, setEditBaseline] = useState<string | null>(null);
 
@@ -52,18 +79,7 @@ export function PatientDetailPage() {
         const found = patients.find((p) => p.id === id);
         setPatient(found ?? null);
         if (found && !isEditing) {
-            setFormData({
-                fullName: found.fullName,
-                nicknames: found.nicknames.join(", "),
-                phoneNumbers: found.phoneNumbers.length > 0
-                    ? found.phoneNumbers.map((pn) => ({ number: pn.number, label: pn.label ?? "" }))
-                    : [{ number: "", label: "" }],
-                alternateContacts: found.alternateContacts.map((c) => ({ ...c })),
-                address: found.address,
-                facilityName: found.facilityName || "",
-                notes: found.notes,
-                status: found.status,
-            });
+            setFormData(toEditForm(found));
         }
     }, [id, patients, isEditing]);
 
@@ -78,31 +94,45 @@ export function PatientDetailPage() {
         );
     }
 
-    const handleStatusToggle = async () => {
-        if (patient.status === "active" || patient.status === "evaluation") {
-            await discharge(patient.id);
-        } else {
-            await reactivate(patient.id);
+    /** Change status with one tap, then offer Undo or show what went wrong. */
+    const changeStatus = async (change: (id: string) => Promise<void>, doneText: string) => {
+        const { id: patientId, status, forOtherPtAt } = patient;
+        setIsStatusBusy(true);
+        setStatusMessage(null);
+        try {
+            await change(patientId);
+            // These store actions put errors in the store instead of throwing.
+            const error = usePatientStore.getState().error;
+            if (error) {
+                setStatusMessage({ patientId, text: `Nothing was changed: ${error}`, isError: true });
+                return;
+            }
+            const undo = async () => {
+                try {
+                    await update(patientId, { status, forOtherPtAt }, { record: false });
+                    setStatusMessage(null);
+                } catch (err) {
+                    const reason = err instanceof Error ? err.message : "unknown error";
+                    setStatusMessage({ patientId, text: `Couldn't undo: ${reason}`, isError: true });
+                }
+            };
+            setStatusMessage({ patientId, text: doneText, undo });
+        } finally {
+            setIsStatusBusy(false);
         }
     };
 
-    const handleMarkForOtherPt = async () => {
-        await markForOtherPt(patient.id);
-    };
+    const handleStatusToggle = () =>
+        patient.status === "active" || patient.status === "evaluation"
+            ? changeStatus(discharge, `Discharged ${patient.fullName}.`)
+            : changeStatus(reactivate, `Reactivated ${patient.fullName}.`);
+
+    const handleMarkForOtherPt = () =>
+        changeStatus(markForOtherPt, `Marked ${patient.fullName} for another PT.`);
 
     const handleStartEdit = () => {
-        const initial: EditFormData = {
-            fullName: patient.fullName,
-            nicknames: patient.nicknames.join(", "),
-            phoneNumbers: patient.phoneNumbers.length > 0
-                ? patient.phoneNumbers.map((pn) => ({ number: pn.number, label: pn.label ?? "" }))
-                : [{ number: "", label: "" }],
-            alternateContacts: patient.alternateContacts.map((c) => ({ ...c })),
-            address: patient.address,
-            facilityName: patient.facilityName || "",
-            notes: patient.notes,
-            status: patient.status,
-        };
+        const initial = toEditForm(patient);
+        setStatusMessage(null);
         setFormData(initial);
         setEditBaseline(JSON.stringify(initial));
         setFormError(null);
@@ -140,7 +170,8 @@ export function PatientDetailPage() {
                 alternateContacts: cleanAlternateContacts(formData.alternateContacts),
                 address: formData.address.trim(),
                 facilityName: formData.facilityName.trim() || undefined,
-                notes: formData.notes.trim(),
+                email: formData.email.trim() || undefined,
+                notes: joinEmailToNotes(formData.notes, formData.email),
                 status: formData.status,
             };
             if (formData.status === "for-other-pt" && patient.status !== "for-other-pt") {
@@ -321,6 +352,23 @@ export function PatientDetailPage() {
                             value={formData.address}
                             onChange={(e) => handleInputChange("address", e.target.value)}
                             className="w-full input-google"
+                        />
+                    </div>
+
+                    <div>
+                        <label
+                            htmlFor="edit-patient-email"
+                            className="block text-sm font-medium text-[var(--color-text-secondary)] mb-1"
+                        >
+                            Email
+                        </label>
+                        <input
+                            id="edit-patient-email"
+                            type="email"
+                            value={formData.email}
+                            onChange={(e) => handleInputChange("email", e.target.value)}
+                            className="w-full input-google"
+                            placeholder="name@example.com"
                         />
                     </div>
 
@@ -517,6 +565,27 @@ export function PatientDetailPage() {
                     </Card>
                 )}
 
+                {statusMessage?.patientId === patient.id && (
+                    <div
+                        role="status"
+                        className={`flex items-center justify-between gap-3 rounded border p-3 text-sm ${statusMessage.isError
+                                ? "border-amber-500 dark:border-amber-400 bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300"
+                                : "border-green-600 dark:border-green-400 bg-green-50 dark:bg-green-950 text-green-700 dark:text-green-300"
+                            }`}
+                    >
+                        <span>{statusMessage.text}</span>
+                        {statusMessage.undo && (
+                            <button
+                                type="button"
+                                onClick={() => void statusMessage.undo?.()}
+                                className="shrink-0 font-semibold underline"
+                            >
+                                Undo
+                            </button>
+                        )}
+                    </div>
+                )}
+
                 {/* Actions */}
                 <div className="flex gap-3">
                     <Button variant="secondary" className="flex-1" onClick={handleStartEdit}>
@@ -528,6 +597,7 @@ export function PatientDetailPage() {
                             variant="secondary"
                             className="flex-1"
                             onClick={() => void handleMarkForOtherPt()}
+                            disabled={isStatusBusy}
                         >
                             Other PT
                         </Button>
@@ -536,6 +606,7 @@ export function PatientDetailPage() {
                         variant={patient.status === "active" || patient.status === "evaluation" ? "danger" : "primary"}
                         className="flex-1"
                         onClick={() => void handleStatusToggle()}
+                        disabled={isStatusBusy}
                     >
                         {patient.status === "active" || patient.status === "evaluation"
                             ? "Discharge"

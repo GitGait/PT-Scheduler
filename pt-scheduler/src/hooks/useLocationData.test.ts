@@ -18,6 +18,7 @@ import { useLocationData } from "./useLocationData";
 import { db } from "../db/schema";
 import { patientDB } from "../db/operations";
 import { geocodeAddress } from "../api/geocode";
+import { ApiError } from "../utils/apiError";
 import { usePatientStore } from "../stores/patientStore";
 
 const SELECTED_DATE = "2026-04-15";
@@ -175,6 +176,40 @@ describe("useLocationData", () => {
 
         // Flush any pending distance-matrix debounce so it doesn't pollute later tests.
         await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+
+    it("doesn't look up a not-found address again until it is edited", async () => {
+        vi.mocked(geocodeAddress).mockRejectedValue(new ApiError("Address not found", 404, "NOT_FOUND"));
+        const appointments = [makeAppointment({ id: "a1", patientId: "p1" })];
+        const { rerender } = renderHook(
+            (i: ReturnType<typeof buildInputs>) =>
+                useLocationData(i.appointments, i.patientById, i.appointmentsByDay, i.selectedDayAppointments, i.selectedDate),
+            { initialProps: buildInputs([makePatient({ id: "p1", address: "bad st" })], appointments) },
+        );
+        await waitFor(() => expect(geocodeAddress).toHaveBeenCalledTimes(1));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        rerender(buildInputs([makePatient({ id: "p1", address: "bad st" })], [...appointments]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(geocodeAddress).toHaveBeenCalledTimes(1);
+
+        rerender(buildInputs([makePatient({ id: "p1", address: "good st" })], [...appointments]));
+        await waitFor(() => expect(geocodeAddress).toHaveBeenLastCalledWith("good st"));
+    });
+
+    it("keeps a lookup's result when visits reload while it is running", async () => {
+        let finish: (v: { lat: number; lng: number }) => void = () => {};
+        vi.mocked(geocodeAddress).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+        const patients = [makePatient({ id: "p1" })];
+        const appointments = [makeAppointment({ id: "a1", patientId: "p1" })];
+        const { result, rerender } = renderHook(
+            (i: ReturnType<typeof buildInputs>) =>
+                useLocationData(i.appointments, i.patientById, i.appointmentsByDay, i.selectedDayAppointments, i.selectedDate),
+            { initialProps: buildInputs(patients, appointments) },
+        );
+        rerender(buildInputs(patients, [...appointments]));
+        finish({ lat: 40.6, lng: -74.6 });
+        await waitFor(() => expect(result.current.resolvedPatientCoordinates.p1).toEqual({ lat: 40.6, lng: -74.6 }));
     });
 
     it("leaves cancelled visits out of the drive route", () => {

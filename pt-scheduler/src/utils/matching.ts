@@ -158,6 +158,39 @@ function fuzzyMatch(
   };
 }
 
+/** True when the names differ by one typed, missing or swapped letter at most. */
+function isOneTypoApart(nameA: string, nameB: string): boolean {
+  const [a, b] = [nameA, nameB].map((name) => [...tokenSet(name)].sort().join(" "));
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const restA = a.slice(start, endA);
+  const restB = b.slice(start, endB);
+  if (restA.length <= 1 && restB.length <= 1) return true;
+  return restA.length === 2 && restB.length === 2 && restA[0] === restB[1] && restA[1] === restB[0];
+}
+
+/**
+ * Existing patients who may be the same person as a name about to be added:
+ * same words in any order, a known nickname, a missing middle name, or a typo.
+ */
+export function findPossibleDuplicates<T extends MatchCandidate>(fullName: string, patients: T[]): T[] {
+  const entered: MatchCandidate = { id: "", fullName, nicknames: [] };
+  // One word alone ("Maria") is contained in too many names to mean anything.
+  const contains = (name: string, other: MatchCandidate) =>
+    tokenSet(name).size > 1 && matchCandidate(name, [other]).confidence >= 90;
+
+  return patients.filter(
+    (p) =>
+      isOneTypoApart(fullName, p.fullName) || contains(fullName, p) || contains(p.fullName, entered)
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3: AI Fallback (calls /api/match-patient)
 // ---------------------------------------------------------------------------

@@ -134,6 +134,24 @@ describe("useSync calendar pull", () => {
         expect(await localIds()).toEqual(["kept"]);
     });
 
+    it("only rewrites a visit and reloads the schedule when something changed", async () => {
+        await addLocalVisit("A", "v1", 5);
+        addGoogleEvent("A", "v1", 5);
+        const before = await db.appointments.get("v1");
+        const onSynced = vi.fn();
+        window.addEventListener("pt-scheduler:appointments-synced", onSynced);
+
+        await runSync("A");
+        expect((await db.appointments.get("v1"))?.updatedAt).toEqual(before?.updatedAt);
+        expect(onSynced).not.toHaveBeenCalled();
+
+        google.byCalendar.A[0].privateMetadata.ptSchedulerStatus = "no-show";
+        await runSync("A");
+        expect((await db.appointments.get("v1"))?.status).toBe("no-show");
+        expect(onSynced).toHaveBeenCalled();
+        window.removeEventListener("pt-scheduler:appointments-synced", onSynced);
+    });
+
     it("keeps visits from the previous calendar after switching", async () => {
         await addLocalVisit("A", "v1", -3);
         await runSync("B");

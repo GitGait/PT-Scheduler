@@ -41,6 +41,15 @@ describe("reconcilePatientsFromSheetSnapshot", () => {
         expect(await db.patients.get("d")).toBeDefined();
     });
 
+    it("reads the email from the notes when the sheet has no email column", async () => {
+        const fromSheet = { ...makePatient("a", "active"), notes: "Gate 12\nEmail: a@b.com" };
+        await reconcilePatientsFromSheetSnapshot(sheetId, [fromSheet]);
+        expect((await db.patients.get("a"))?.email).toBe("a@b.com");
+
+        await reconcilePatientsFromSheetSnapshot(sheetId, [{ ...fromSheet, notes: "Gate 12" }]);
+        expect((await db.patients.get("a"))?.email).toBeUndefined();
+    });
+
     it("still removes patients deleted from a readable tab", async () => {
         await reconcilePatientsFromSheetSnapshot(sheetId, [makePatient("a", "active"), makePatient("b", "active")]);
 

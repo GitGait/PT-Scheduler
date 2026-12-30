@@ -19,6 +19,25 @@ const BOILERPLATE_NOTE_PATTERNS = [
     /^https?:\/\/\S+$/i,
 ];
 
+const EMAIL_NOTE_LINE = /^\s*email\s*:\s*(\S+@\S+)\s*$/i;
+
+/**
+ * The Google Sheet has no email column by default, so a patient's email also
+ * travels as an "Email: ..." line in the notes. Split that line back out.
+ */
+export function splitEmailFromNotes(notes: string): { email: string; notes: string } {
+    const lines = notes.split("\n");
+    const index = lines.findIndex((line) => EMAIL_NOTE_LINE.test(line));
+    if (index === -1) return { email: "", notes };
+    const email = EMAIL_NOTE_LINE.exec(lines[index])?.[1] ?? "";
+    return { email, notes: lines.filter((_, i) => i !== index).join("\n") };
+}
+
+/** Notes with the "Email: ..." line added back; none when the email is blank. */
+export function joinEmailToNotes(notes: string, email: string): string {
+    return [notes.trim(), email.trim() ? `Email: ${email.trim()}` : ""].filter(Boolean).join("\n");
+}
+
 function stripHtml(line: string): string {
     return line
         .replace(/<[^>]*>/g, " ")

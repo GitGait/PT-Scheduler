@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Appointment, Patient } from "../types";
 import { geocodeAddress } from "../api/geocode";
+import { ApiError } from "../utils/apiError";
 import { getDistanceMatrix } from "../api/distance";
 import {
     getHomeBase,
@@ -15,6 +16,9 @@ export interface LegInfo {
     fromHome: boolean;
     isRealDistance: boolean;
 }
+
+const GEOCODE_RETRY_BASE_MS = 15_000;
+const GEOCODE_RETRY_MAX_MS = 5 * 60_000;
 
 /** Cancelled visits aren't driven to, so they don't count toward the route. */
 function isDriveStop(appointment: Appointment): boolean {
@@ -48,6 +52,11 @@ export function useLocationData(
         Record<string, { lat: number; lng: number }>
     >({});
     const patientGeocodeInFlightRef = useRef(new Set<string>());
+    // Lookups that failed. "Address not found" isn't retried until the address
+    // is edited; anything else (signal, sign-in) is retried with a growing wait.
+    const failedGeocodesRef = useRef(new Map<string, { address: string; notFound: boolean }>());
+    const geocodeRetryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; attempts: number }>({ attempts: 0 });
+    const [geocodeRetryTick, setGeocodeRetryTick] = useState(0);
 
     // Driving distances from Google Distance Matrix API (real road distances)
     const [drivingDistances, setDrivingDistances] = useState<
@@ -96,14 +105,26 @@ export function useLocationData(
     }, []);
 
     useEffect(() => {
-        let cancelled = false;
+        const retry = geocodeRetryRef.current;
+        return () => clearTimeout(retry.timer);
+    }, []);
+
+    useEffect(() => {
+        const alreadyFailed = (key: string, address: string) =>
+            failedGeocodesRef.current.get(key)?.address === address;
+        const recordFailure = (key: string, address: string, err: unknown) => {
+            failedGeocodesRef.current.set(key, {
+                address,
+                notFound: err instanceof ApiError && err.status === 404,
+            });
+        };
         const patientsNeedingCoordinates: Patient[] = [];
         const personalEventsNeedingCoordinates: Appointment[] = [];
 
         for (const appointment of appointments) {
             // Personal events with addresses: geocode using appointment.id as key
             if (isPersonalEvent(appointment)) {
-                if (appointment.address?.trim() && !resolvedPatientCoordinates[appointment.id] && !patientGeocodeInFlightRef.current.has(appointment.id)) {
+                if (appointment.address?.trim() && !resolvedPatientCoordinates[appointment.id] && !patientGeocodeInFlightRef.current.has(appointment.id) && !alreadyFailed(appointment.id, appointment.address)) {
                     personalEventsNeedingCoordinates.push(appointment);
                 }
                 continue;
@@ -120,7 +141,7 @@ export function useLocationData(
             if (resolvedPatientCoordinates[patient.id]) {
                 continue;
             }
-            if (patientGeocodeInFlightRef.current.has(patient.id)) {
+            if (patientGeocodeInFlightRef.current.has(patient.id) || alreadyFailed(patient.id, patient.address)) {
                 continue;
             }
             patientsNeedingCoordinates.push(patient);
@@ -151,16 +172,16 @@ export function useLocationData(
                             // TTL cache (per Maps Platform ToS §3.2.3(b)), so repeat
                             // lookups are cheap within that window and re-resolve
                             // automatically afterward.
-                        } catch {
-                            // Skip unresolved addresses
+                        } catch (err) {
+                            recordFailure(patient.id, patient.address, err);
                         }
                     }),
                     ...personalEventsNeedingCoordinates.map(async (apt) => {
                         try {
                             const geocoded = await geocodeAddress(apt.address!);
                             updates[apt.id] = { lat: geocoded.lat, lng: geocoded.lng };
-                        } catch {
-                            // Skip unresolved addresses
+                        } catch (err) {
+                            recordFailure(apt.id, apt.address!, err);
                         }
                     }),
                 ]);
@@ -173,16 +194,31 @@ export function useLocationData(
                 }
             }
 
-            if (!cancelled && Object.keys(updates).length > 0) {
+            // Keep results even if the visits reloaded meanwhile: that newer
+            // run skipped these lookups because they were already in flight.
+            if (Object.keys(updates).length > 0) {
                 setResolvedPatientCoordinates((current) => ({ ...current, ...updates }));
+            }
+
+            const failed = failedGeocodesRef.current;
+            const retry = geocodeRetryRef.current;
+            if ([...failed.values()].some((f) => !f.notFound)) {
+                const delay = Math.min(GEOCODE_RETRY_BASE_MS * 2 ** retry.attempts, GEOCODE_RETRY_MAX_MS);
+                retry.attempts += 1;
+                clearTimeout(retry.timer);
+                retry.timer = setTimeout(() => {
+                    for (const [key, f] of failed) {
+                        if (!f.notFound) failed.delete(key);
+                    }
+                    setGeocodeRetryTick((tick) => tick + 1);
+                }, delay);
+            } else {
+                retry.attempts = 0;
             }
         };
 
         void geocodeAll();
-        return () => {
-            cancelled = true;
-        };
-    }, [appointments, patientById, resolvedPatientCoordinates]);
+    }, [appointments, patientById, resolvedPatientCoordinates, geocodeRetryTick]);
 
     // Memoized signature of just the selected day's appointments + their resolved
     // coordinates, rounded to 4 decimals to match makeCoordKey. Gates the fetch

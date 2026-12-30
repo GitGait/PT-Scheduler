@@ -210,18 +210,21 @@ export function SchedulePage() {
     }, [loadByRange, loadOnHold, loadDayNotes, weekStart, weekEnd]);
 
     useEffect(() => {
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
         const handleAppointmentsSynced = () => {
+            clearTimeout(retryTimer);
             if (!weekStart || !weekEnd) {
                 return;
             }
-            // Don't reload during active drag/resize — the natural
-            // triggerSync() after drop/resize-end will refresh data.
+            // Don't reload during active drag/resize; try again shortly, since
+            // later syncs only fire this event when something changed.
             if (
                 touchDragRef.current?.activated ||
                 draggingAppointmentIdRef.current ||
                 resizeSessionRef.current ||
                 isInMutationCooldown(3000)
             ) {
+                retryTimer = setTimeout(handleAppointmentsSynced, 3000);
                 return;
             }
             // Preserve scroll position when sync replaces appointments
@@ -243,6 +246,7 @@ export function SchedulePage() {
         window.addEventListener(APPOINTMENTS_SYNCED_EVENT, handleAppointmentsSynced);
         window.addEventListener(DAY_NOTES_SYNCED_EVENT, handleDayNotesSynced);
         return () => {
+            clearTimeout(retryTimer);
             window.removeEventListener(APPOINTMENTS_SYNCED_EVENT, handleAppointmentsSynced);
             window.removeEventListener(DAY_NOTES_SYNCED_EVENT, handleDayNotesSynced);
         };

@@ -21,6 +21,8 @@ import type { AlternateContact } from "../utils/validation";
 import { AlternateContactsEditor, cleanAlternateContacts } from "../components/ui/AlternateContactsEditor";
 import { PERSONAL_PATIENT_ID } from "../utils/personalEventColors";
 import { confirmPatientDelete } from "../utils/patientName";
+import { joinEmailToNotes } from "../utils/chipNoteText";
+import { findPossibleDuplicates } from "../utils/matching";
 import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 type PatientTab = "current" | "for-other-pt" | "discharged";
@@ -137,6 +139,8 @@ export function PatientsPage() {
     const formContentRef = useRef<HTMLDivElement>(null);
     const [formData, setFormData] = useState<PatientFormData>(emptyForm);
     const [formError, setFormError] = useState<string | null>(null);
+    // Existing patients the new name resembles, and the name they were found for.
+    const [duplicateWarning, setDuplicateWarning] = useState<{ name: string; matches: Patient[] } | null>(null);
     const [saveMessage, setSaveMessage] = useState<string | null>(null);
     const [saveWarning, setSaveWarning] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState(false);
@@ -261,6 +265,7 @@ export function PatientsPage() {
     const handleOpenAdd = () => {
         setFormData(emptyForm);
         setFormError(null);
+        setDuplicateWarning(null);
         setIntakeText("");
         setIsAddOpen(true);
     };
@@ -522,12 +527,18 @@ export function PatientsPage() {
         }
     };
 
+    const scrollFormToEnd = () => {
+        requestAnimationFrame(() => {
+            formContentRef.current?.scrollTo({ top: formContentRef.current.scrollHeight, behavior: "smooth" });
+        });
+    };
+
+    const isDuplicateWarned = duplicateWarning !== null && duplicateWarning.name === formData.fullName.trim();
+
     const handleSubmit = async () => {
         if (!formData.fullName.trim()) {
             setFormError("Patient name is required.");
-            requestAnimationFrame(() => {
-                formContentRef.current?.scrollTo({ top: formContentRef.current.scrollHeight, behavior: "smooth" });
-            });
+            scrollFormToEnd();
             return;
         }
 
@@ -537,10 +548,20 @@ export function PatientsPage() {
         setSaveWarning(null);
 
         try {
+            const name = formData.fullName.trim();
+            if (duplicateWarning?.name !== name) {
+                // Check the whole database: `patients` may be narrowed by a search.
+                const everyone = (await patientDB.getAll()).filter((p) => p.id !== PERSONAL_PATIENT_ID);
+                const matches = findPossibleDuplicates(name, everyone);
+                setDuplicateWarning(matches.length > 0 ? { name, matches } : null);
+                if (matches.length > 0) {
+                    scrollFormToEnd();
+                    return;
+                }
+            }
+
             const normalizedEmail = formData.email.trim();
-            const notesWithEmail = [formData.notes.trim(), normalizedEmail ? `Email: ${normalizedEmail}` : ""]
-                .filter(Boolean)
-                .join("\n");
+            const notesWithEmail = joinEmailToNotes(formData.notes, normalizedEmail);
 
             const id = await add({
                 fullName: formData.fullName.trim(),
@@ -1028,6 +1049,26 @@ export function PatientsPage() {
                                 />
                             </div>
 
+                            {isDuplicateWarned && (
+                                <div
+                                    role="alert"
+                                    className="rounded border border-amber-500 dark:border-amber-400 bg-amber-50 dark:bg-amber-950 p-3 text-sm text-amber-700 dark:text-amber-300"
+                                >
+                                    <p className="font-medium">You may already have this patient:</p>
+                                    <ul className="mt-1 space-y-1">
+                                        {duplicateWarning.matches.slice(0, 3).map((match) => (
+                                            <li key={match.id}>
+                                                <Link to={`/patients/${match.id}`} className="underline">
+                                                    {match.fullName}
+                                                </Link>
+                                                {` (${match.status === "for-other-pt" ? "for other PT" : match.status}) ${match.address}`}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                    <p className="mt-1">If this is someone else, tap Add Anyway.</p>
+                                </div>
+                            )}
+
                             {formError && (
                                 <p className="text-sm text-red-600 dark:text-red-400">{formError}</p>
                             )}
@@ -1042,7 +1083,7 @@ export function PatientsPage() {
                                 onClick={() => void handleSubmit()}
                                 disabled={isSaving}
                             >
-                                {isSaving ? "Saving..." : "Add Patient"}
+                                {isSaving ? "Saving..." : isDuplicateWarned ? "Add Anyway" : "Add Patient"}
                             </Button>
                         </div>
                     </div>
