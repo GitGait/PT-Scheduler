@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeVisits } from "./scheduling";
+import { getVisibleDayRange, summarizeVisits } from "./scheduling";
 import type { Appointment, AppointmentStatus } from "../types";
 
 const visit = (id: string, date: string, startTime: string, status: AppointmentStatus = "scheduled") =>
@@ -33,5 +33,21 @@ describe("summarizeVisits", () => {
             now
         );
         expect(summary).toEqual({ count: 0 });
+    });
+});
+
+describe("getVisibleDayRange", () => {
+    const at = (start: number, minutes = 45) => ({ start: start * 60, end: start * 60 + minutes });
+
+    it("keeps 7:30 AM to 8 PM when everything fits", () => {
+        expect(getVisibleDayRange([])).toEqual({ start: 450, end: 1200 });
+        expect(getVisibleDayRange([at(7.5), at(19.25)])).toEqual({ start: 450, end: 1200 });
+    });
+
+    it("stretches to whole hours for early and late visits", () => {
+        expect(getVisibleDayRange([at(6.5)])).toEqual({ start: 360, end: 1200 });
+        expect(getVisibleDayRange([at(7.25)])).toEqual({ start: 420, end: 1200 });
+        expect(getVisibleDayRange([at(19.5)])).toEqual({ start: 450, end: 1260 });
+        expect(getVisibleDayRange([at(23.5, 60)])).toEqual({ start: 450, end: 1440 });
     });
 });

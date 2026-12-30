@@ -119,6 +119,19 @@ export function estimateDriveMinutes(miles: number): number {
 }
 
 /**
+ * The minutes of the day the grid must cover to show every item: the normal
+ * day, widened to whole hours for anything earlier or later.
+ */
+export function getVisibleDayRange(items: { start: number; end: number }[]): { start: number; end: number } {
+    const earliest = Math.min(DAY_START_MINUTES, ...items.map((i) => i.start));
+    const latest = Math.max(DAY_END_MINUTES, ...items.map((i) => i.end));
+    return {
+        start: earliest < DAY_START_MINUTES ? Math.max(0, Math.floor(earliest / 60) * 60) : DAY_START_MINUTES,
+        end: Math.min(24 * 60, Math.ceil(latest / 60) * 60),
+    };
+}
+
+/**
  * Convert time string (HH:MM) to minutes since midnight.
  */
 export function timeStringToMinutes(time: string): number {

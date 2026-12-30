@@ -25,6 +25,7 @@ import { DayMapModal } from "../components/DayMapModal";
 import { OptimizeDayModal } from "../components/OptimizeDayModal";
 import { layoutDayAppointments, overlapChipPosition } from "../components/appointments/overlapChipLayout";
 import { useLocationData } from "../hooks/useLocationData";
+import { useVisibleDayRange } from "../hooks/useVisibleDayRange";
 import { useWeekActions } from "../hooks/useWeekActions";
 import { usePlacementSource } from "../hooks/usePlacementSource";
 import { PlacementBanner } from "../components/appointments/PlacementBanner";
@@ -64,6 +65,7 @@ import {
 
 import {
     toLocalIsoDate,
+    toLocalTime,
     parseLocalDate,
     todayIso,
     timeStringToMinutes,
@@ -74,8 +76,6 @@ import {
     isIOS,
     getWeekDates,
     SLOT_MINUTES,
-    DAY_START_MINUTES,
-    DAY_END_MINUTES,
     SLOT_HEIGHT_PX,
     MIN_DURATION_MINUTES,
 } from "../utils/scheduling";
@@ -189,14 +189,6 @@ export function SchedulePage() {
     const displayDates = useMemo(() => {
         return viewMode === 'day' ? [selectedDate] : weekDates;
     }, [viewMode, selectedDate, weekDates]);
-
-    const timeSlots = useMemo(() => {
-        const slots: number[] = [];
-        for (let minutes = DAY_START_MINUTES; minutes < DAY_END_MINUTES; minutes += SLOT_MINUTES) {
-            slots.push(minutes);
-        }
-        return slots;
-    }, []);
 
     useEffect(() => {
         void loadAll();
@@ -338,6 +330,18 @@ export function SchedulePage() {
         }
         return grouped;
     }, [dayNotes, displayDates]);
+
+    // Robust scroll preservation that survives async re-renders (DB updates, state changes)
+    const pendingScrollRestoreRef = useRef<{ top: number; left: number; rendersLeft: number } | null>(null);
+
+    const { dayStartMinutes, dayEndMinutes, timeSlots } = useVisibleDayRange({
+        dates: displayDates,
+        appointmentsByDay,
+        notesByDay,
+        scrollRef: zoomContainerRef,
+        pendingScrollRef: pendingScrollRestoreRef,
+        zoomScale,
+    });
 
     const [dayNoteDate, setDayNoteDate] = useState<string | null>(null);
     const [dayNotePrefillMinutes, setDayNotePrefillMinutes] = useState<number | undefined>(undefined);
@@ -561,11 +565,9 @@ export function SchedulePage() {
             0,
             Math.min(timeSlots.length - 1, Math.floor(y / scaledSlotHeight))
         );
-        return minutesToTimeString(DAY_START_MINUTES + slotIndex * SLOT_MINUTES);
+        return minutesToTimeString(dayStartMinutes + slotIndex * SLOT_MINUTES);
     };
 
-    // Robust scroll preservation that survives async re-renders (DB updates, state changes)
-    const pendingScrollRestoreRef = useRef<{ top: number; left: number; rendersLeft: number } | null>(null);
     const programmaticScrollRef = useRef(false);
 
     useLayoutEffect(() => {
@@ -1217,7 +1219,7 @@ export function SchedulePage() {
             if (session.edge === "bottom") {
                 const maxDuration = Math.max(
                     MIN_DURATION_MINUTES,
-                    DAY_END_MINUTES - session.initialStartMinutes
+                    dayEndMinutes - session.initialStartMinutes
                 );
                 const proposedDuration =
                     session.initialDuration + deltaSlots * SLOT_MINUTES;
@@ -1229,7 +1231,7 @@ export function SchedulePage() {
                 const proposedStart =
                     session.initialStartMinutes + deltaSlots * SLOT_MINUTES;
                 nextStartMinutes = Math.max(
-                    DAY_START_MINUTES,
+                    dayStartMinutes,
                     Math.min(
                         session.initialEndMinutes - MIN_DURATION_MINUTES,
                         proposedStart
@@ -1328,7 +1330,7 @@ export function SchedulePage() {
             window.removeEventListener("touchend", handleEnd);
             window.removeEventListener("touchcancel", handleEnd);
         };
-    }, [update]);
+    }, [update, dayStartMinutes, dayEndMinutes]);
 
     // Touch-based drag move tracking for mobile appointment dragging
     useEffect(() => {
@@ -1354,7 +1356,7 @@ export function SchedulePage() {
                 0,
                 Math.min(timeSlots.length - 1, Math.floor(y / scaledSlotHeight))
             );
-            const startTime = minutesToTimeString(DAY_START_MINUTES + slotIndex * SLOT_MINUTES);
+            const startTime = minutesToTimeString(dayStartMinutes + slotIndex * SLOT_MINUTES);
             return date ? { date, startTime } : null;
         };
 
@@ -1445,7 +1447,7 @@ export function SchedulePage() {
             window.removeEventListener('touchmove', handleTouchDragMove);
             window.removeEventListener('touchmove', handleNoteTouchDragMove);
         };
-    }, [zoomScale, timeSlots.length]);
+    }, [zoomScale, timeSlots.length, dayStartMinutes]);
 
     useEffect(() => {
         return () => {
@@ -1541,29 +1543,17 @@ export function SchedulePage() {
         };
     }, [weekStart, weekEnd, googleCalendars, enabledCalendars, setExternalEvents]);
 
-    // Current time line position - updates every minute
-    const [currentTimePosition, setCurrentTimePosition] = useState<number | null>(() => {
-        const now = new Date();
-        const currentMinutes = now.getHours() * 60 + now.getMinutes();
-        if (currentMinutes < DAY_START_MINUTES || currentMinutes > DAY_END_MINUTES) {
-            return null;
-        }
-        return ((currentMinutes - DAY_START_MINUTES) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
-    });
-
+    // Current time line - updates every minute
+    const getMinutesNow = () => timeStringToMinutes(toLocalTime(new Date()));
+    const [minutesNow, setMinutesNow] = useState(getMinutesNow);
     useEffect(() => {
-        const updateTimePosition = () => {
-            const now = new Date();
-            const currentMinutes = now.getHours() * 60 + now.getMinutes();
-            if (currentMinutes < DAY_START_MINUTES || currentMinutes > DAY_END_MINUTES) {
-                setCurrentTimePosition(null);
-            } else {
-                setCurrentTimePosition(((currentMinutes - DAY_START_MINUTES) / SLOT_MINUTES) * SLOT_HEIGHT_PX);
-            }
-        };
-        const interval = setInterval(updateTimePosition, 60_000);
+        const interval = setInterval(() => setMinutesNow(getMinutesNow()), 60_000);
         return () => clearInterval(interval);
     }, []);
+    const currentTimePosition =
+        minutesNow < dayStartMinutes || minutesNow > dayEndMinutes
+            ? null
+            : ((minutesNow - dayStartMinutes) / SLOT_MINUTES) * SLOT_HEIGHT_PX;
 
     return (
         <div className="h-full min-h-0 flex flex-col bg-[var(--color-background)] transition-colors duration-200">
@@ -1873,10 +1863,10 @@ export function SchedulePage() {
                                             {enabledCalendars["pt-appointments"] !== false && dayAppointments.map((appointment) => {
                                                 const displayDuration = getRenderedDuration(appointment);
                                                 const startMinutes = getRenderedStartMinutes(appointment);
-                                                const blockStart = Math.max(startMinutes, DAY_START_MINUTES);
+                                                const blockStart = Math.max(startMinutes, dayStartMinutes);
                                                 const blockEnd = Math.min(
                                                     startMinutes + displayDuration,
-                                                    DAY_END_MINUTES
+                                                    dayEndMinutes
                                                 );
 
                                                 if (blockEnd <= blockStart) {
@@ -1884,7 +1874,7 @@ export function SchedulePage() {
                                                 }
 
                                                 const topPx =
-                                                    ((blockStart - DAY_START_MINUTES) / SLOT_MINUTES) *
+                                                    ((blockStart - dayStartMinutes) / SLOT_MINUTES) *
                                                         SLOT_HEIGHT_PX +
                                                     1;
                                                 const heightPx = Math.max(
@@ -2123,14 +2113,14 @@ export function SchedulePage() {
                                                 const endMinutes = endDate.getHours() * 60 + endDate.getMinutes();
 
                                                 // Handle all-day events or events outside visible range
-                                                const blockStart = Math.max(startMinutes, DAY_START_MINUTES);
-                                                const blockEnd = Math.min(endMinutes ?? DAY_END_MINUTES, DAY_END_MINUTES);
+                                                const blockStart = Math.max(startMinutes, dayStartMinutes);
+                                                const blockEnd = Math.min(endMinutes ?? dayEndMinutes, dayEndMinutes);
 
                                                 if (blockEnd <= blockStart) {
                                                     return null;
                                                 }
 
-                                                const topPx = ((blockStart - DAY_START_MINUTES) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
+                                                const topPx = ((blockStart - dayStartMinutes) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
                                                 const heightPx = Math.max(
                                                     SLOT_HEIGHT_PX - 2,
                                                     ((blockEnd - blockStart) / SLOT_MINUTES) * SLOT_HEIGHT_PX - 2
@@ -2178,18 +2168,18 @@ export function SchedulePage() {
                                                         timeStringToMinutes(dragPreview.startTime);
                                                     const previewBlockStart = Math.max(
                                                         previewStartMinutes,
-                                                        DAY_START_MINUTES
+                                                        dayStartMinutes
                                                     );
                                                     const previewBlockEnd = Math.min(
                                                         previewStartMinutes + previewDuration,
-                                                        DAY_END_MINUTES
+                                                        dayEndMinutes
                                                     );
                                                     if (previewBlockEnd <= previewBlockStart) {
                                                         return null;
                                                     }
 
                                                     const previewTopPx =
-                                                        ((previewBlockStart - DAY_START_MINUTES) /
+                                                        ((previewBlockStart - dayStartMinutes) /
                                                             SLOT_MINUTES) *
                                                             SLOT_HEIGHT_PX +
                                                         1;
@@ -2218,10 +2208,10 @@ export function SchedulePage() {
                                             {(notesByDay[date] ?? [])
                                                 .filter((note) => note.startMinutes != null)
                                                 .map((note) => {
-                                                    const noteStart = Math.max(note.startMinutes!, DAY_START_MINUTES);
-                                                    const noteEnd = Math.min(note.startMinutes! + SLOT_MINUTES, DAY_END_MINUTES);
+                                                    const noteStart = Math.max(note.startMinutes!, dayStartMinutes);
+                                                    const noteEnd = Math.min(note.startMinutes! + SLOT_MINUTES, dayEndMinutes);
                                                     if (noteEnd <= noteStart) return null;
-                                                    const noteTopPx = ((noteStart - DAY_START_MINUTES) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
+                                                    const noteTopPx = ((noteStart - dayStartMinutes) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
                                                     const noteHeightPx = SLOT_HEIGHT_PX - 2;
                                                     return (
                                                         <DayNoteChip
@@ -2249,7 +2239,7 @@ export function SchedulePage() {
                                                 noteDragPreview?.date === date &&
                                                 (() => {
                                                     const nPreviewStart = timeStringToMinutes(noteDragPreview.startTime);
-                                                    const nPreviewTop = ((Math.max(nPreviewStart, DAY_START_MINUTES) - DAY_START_MINUTES) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
+                                                    const nPreviewTop = ((Math.max(nPreviewStart, dayStartMinutes) - dayStartMinutes) / SLOT_MINUTES) * SLOT_HEIGHT_PX + 1;
                                                     return (
                                                         <div
                                                             className="absolute rounded border-2 border-dashed border-amber-500 bg-amber-500/20"
