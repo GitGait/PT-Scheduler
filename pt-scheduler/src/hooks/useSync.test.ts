@@ -182,4 +182,14 @@ describe("useSync calendar pull", () => {
         );
         expect(vi.mocked(listCalendarEvents).mock.calls.length).toBe(callsBefore + 1);
     });
+
+    it("brings a personal event's address over from another device", async () => {
+        addGoogleEvent("A", "errand", 2, "__personal__");
+        Object.assign(google.byCalendar.A[0].privateMetadata, {
+            ptSchedulerIsPersonal: "true",
+            ptSchedulerPersonalAddress: "1 Main St",
+        });
+        await runSync("A");
+        expect((await db.appointments.get("errand"))?.address).toBe("1 Main St");
+    });
 });

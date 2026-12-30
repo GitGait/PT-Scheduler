@@ -176,4 +176,28 @@ describe("useLocationData", () => {
         // Flush any pending distance-matrix debounce so it doesn't pollute later tests.
         await new Promise((resolve) => setTimeout(resolve, 600));
     });
+
+    it("leaves cancelled visits out of the drive route", () => {
+        const at = (id: string, lat: number) => makePatient({ id, address: `${id} st`, lat, lng: -74.5 });
+        const patients = [at("p1", 40.6), at("far", 45), at("p2", 40.7)];
+        const appointments = [
+            makeAppointment({ id: "a1", patientId: "p1", startTime: "09:00" }),
+            makeAppointment({ id: "x", patientId: "far", startTime: "10:00", status: "cancelled" }),
+            makeAppointment({ id: "a2", patientId: "p2", startTime: "11:00" }),
+        ];
+        vi.mocked(geocodeAddress).mockImplementation(async (address: string) => ({
+            lat: patients.find((p) => p.address === address)!.lat!,
+            lng: -74.5,
+        }));
+        getDistanceMatrixMock.mockResolvedValue({ distances: [] });
+        const i = buildInputs(patients, appointments);
+        const { result } = renderHook(() =>
+            useLocationData(i.appointments, i.patientById, i.appointmentsByDay, i.selectedDayAppointments, i.selectedDate)
+        );
+
+        return waitFor(() => {
+            expect(result.current.legInfoByAppointmentId.a2.miles).toBeCloseTo(6.9, 0);
+            expect(result.current.legInfoByAppointmentId.x.miles).toBeNull();
+        });
+    });
 });

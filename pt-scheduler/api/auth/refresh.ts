@@ -80,6 +80,16 @@ export default async function handler(
         });
 
         if (!response.ok) {
+            // Only "invalid_grant" means the sign-in is really over. Anything
+            // else (Google outage, rate limit) is temporary: keep the cookie so
+            // the app can try again.
+            const failure = (await response.json().catch(() => ({}))) as { error?: string };
+            if (failure.error !== "invalid_grant") {
+                console.error("Google token refresh failed:", response.status, failure.error);
+                res.status(502).json({ error: "Google sign-in is unavailable", code: "UPSTREAM_ERROR" });
+                return;
+            }
+
             // Refresh token revoked or expired — clear cookie
             clearCookie(req, res);
             res.status(401).json({

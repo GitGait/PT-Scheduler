@@ -17,6 +17,8 @@ import {
 import { DEFAULT_VISIT_TYPE_CONFIG } from "../utils/visitTypeColors";
 
 const SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
+// Every write uses valueInputOption=RAW so Google keeps text exactly as typed.
+// USER_ENTERED turns "12/5" into a date and "+1 555..." into a formula.
 const ALT_CONTACT_ENTRY_SEPARATOR = ";";
 const ALT_CONTACT_PART_SEPARATOR = "|";
 const PATIENTS_SHEET_TITLE = "Patients";
@@ -400,7 +402,7 @@ function parsePatientRow(
 
     const id = getValue("id");
     const fullName = getValue("fullName") || getValue("name");
-    const validStatuses = ["active", "discharged", "for-other-pt"] as const;
+    const validStatuses = ["active", "evaluation", "discharged", "for-other-pt"] as const;
     const rawStatus = getValue("status");
     const parsedStatus: Patient["status"] = validStatuses.includes(rawStatus as typeof validStatuses[number])
         ? (rawStatus as Patient["status"])
@@ -562,7 +564,7 @@ async function upsertPatientToNamedSheet(
         const endCol = toColumnLetter(Math.max(effectiveHeaders.length, DEFAULT_PATIENT_HEADERS.length));
         const updateUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
             `${sheetTitle}!A${rowIndex}:${endCol}${rowIndex}`
-        )}?valueInputOption=USER_ENTERED`;
+        )}?valueInputOption=RAW`;
         const updateResponse = await fetchWithTimeout(updateUrl, {
             method: "PUT",
             headers: {
@@ -580,7 +582,7 @@ async function upsertPatientToNamedSheet(
 
     const appendUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
         `${sheetTitle}!A:${toColumnLetter(Math.max(effectiveHeaders.length, DEFAULT_PATIENT_HEADERS.length))}`
-    )}:append?valueInputOption=USER_ENTERED`;
+    )}:append?valueInputOption=RAW`;
     const appendResponse = await fetchWithTimeout(appendUrl, {
         method: "POST",
         headers: {
@@ -769,7 +771,7 @@ async function ensureSheetHeaders(
             const endCol = toColumnLetter(existingHeaders.length + missing.length);
             const writeUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
                 `${sheetTitle}!${startCol}1:${endCol}1`
-            )}?valueInputOption=USER_ENTERED`;
+            )}?valueInputOption=RAW`;
             const response = await fetchWithTimeout(writeUrl, {
                 method: "PUT",
                 headers: {
@@ -787,7 +789,7 @@ async function ensureSheetHeaders(
 
     const writeUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
         `${sheetTitle}!A1:${toColumnLetter(defaultHeaders.length)}1`
-    )}?valueInputOption=USER_ENTERED`;
+    )}?valueInputOption=RAW`;
     const response = await fetchWithTimeout(writeUrl, {
         method: "PUT",
         headers: {
@@ -1065,7 +1067,7 @@ async function ensureDayNoteSheetHeaders(spreadsheetId: string, token: string): 
 
     const writeUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
         `${DAY_NOTES_SHEET_TITLE}!A1:${toColumnLetter(DEFAULT_DAYNOTE_HEADERS.length)}1`
-    )}?valueInputOption=USER_ENTERED`;
+    )}?valueInputOption=RAW`;
     const response = await fetchWithTimeout(writeUrl, {
         method: "PUT",
         headers: {
@@ -1153,7 +1155,7 @@ export async function upsertDayNoteToSheet(spreadsheetId: string, note: DayNote)
         const endCol = toColumnLetter(colCount);
         const updateUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
             `${DAY_NOTES_SHEET_TITLE}!A${rowIndex}:${endCol}${rowIndex}`
-        )}?valueInputOption=USER_ENTERED`;
+        )}?valueInputOption=RAW`;
         const updateResponse = await fetchWithTimeout(updateUrl, {
             method: "PUT",
             headers: {
@@ -1171,7 +1173,7 @@ export async function upsertDayNoteToSheet(spreadsheetId: string, note: DayNote)
 
     const appendUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
         `${DAY_NOTES_SHEET_TITLE}!A:${toColumnLetter(colCount)}`
-    )}:append?valueInputOption=USER_ENTERED`;
+    )}:append?valueInputOption=RAW`;
     const appendResponse = await fetchWithTimeout(appendUrl, {
         method: "POST",
         headers: {
@@ -1429,7 +1431,7 @@ export async function upsertVisitTypeToSheet(
         const endCol = toColumnLetter(colCount);
         const updateUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
             `${VISIT_TYPES_SHEET_TITLE}!A${rowIndex}:${endCol}${rowIndex}`
-        )}?valueInputOption=USER_ENTERED`;
+        )}?valueInputOption=RAW`;
         const updateResponse = await fetchWithTimeout(updateUrl, {
             method: "PUT",
             headers: {
@@ -1447,7 +1449,7 @@ export async function upsertVisitTypeToSheet(
 
     const appendUrl = `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
         `${VISIT_TYPES_SHEET_TITLE}!A:${toColumnLetter(colCount)}`
-    )}:append?valueInputOption=USER_ENTERED`;
+    )}:append?valueInputOption=RAW`;
     const appendResponse = await fetchWithTimeout(appendUrl, {
         method: "POST",
         headers: {

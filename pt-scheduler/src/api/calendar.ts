@@ -61,6 +61,7 @@ const CALENDAR_METADATA_KEYS = {
     isPersonal: "ptSchedulerIsPersonal",
     personalCategory: "ptSchedulerPersonalCategory",
     personalTitle: "ptSchedulerPersonalTitle",
+    personalAddress: "ptSchedulerPersonalAddress",
     chipNote: "ptSchedulerChipNote",
     chipNoteColor: "ptSchedulerChipNoteColor",
 } as const;
@@ -174,7 +175,8 @@ export async function deleteCalendarEvent(
         headers: { Authorization: `Bearer ${token}` },
     });
 
-    if (!response.ok && response.status !== 404) {
+    // 404/410: already gone from Google, which is what we wanted.
+    if (!response.ok && response.status !== 404 && response.status !== 410) {
         const fallback = `Calendar API error (${response.status})`;
         throw new Error(await getCalendarErrorMessage(response, fallback));
     }
@@ -367,6 +369,7 @@ function buildCalendarEvent(
         privateMetadata[CALENDAR_METADATA_KEYS.isPersonal] = "true";
         privateMetadata[CALENDAR_METADATA_KEYS.personalCategory] = appointment.personalCategory ?? "";
         privateMetadata[CALENDAR_METADATA_KEYS.personalTitle] = appointment.title ?? "";
+        privateMetadata[CALENDAR_METADATA_KEYS.personalAddress] = appointment.address ?? "";
     } else {
         privateMetadata[CALENDAR_METADATA_KEYS.patientName] = patientName;
         privateMetadata[CALENDAR_METADATA_KEYS.patientPhone] = patientPhone ?? "";
@@ -390,7 +393,7 @@ function buildCalendarEvent(
         summary: isPersonal
             ? (appointment.title || appointment.personalCategory || "Personal Event")
             : `PT: ${patientName}`,
-        location: isPersonal ? undefined : address,
+        location: isPersonal ? appointment.address : address,
         description: appointment.notes || undefined,
         extendedProperties: {
             private: privateMetadata,

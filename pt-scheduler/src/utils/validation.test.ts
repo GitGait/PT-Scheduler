@@ -253,16 +253,38 @@ describe("ocrResponseSchema", () => {
     expect(result.data?.appointments).toHaveLength(3);
   });
 
-  it("rejects invalid OCR response shape", () => {
-    expect(() =>
-      parseWithSchema(
-        ocrResponseSchema,
-        {
-          appointments: [{ rawName: "", date: "bad-date", time: "930", duration: 5 }]
-        },
-        "ocr"
-      )
-    ).toThrow(/validation failed/i);
+  it("rejects a response without an appointments list", () => {
+    expect(ocrResponseSchema.safeParse({ rows: [] }).success).toBe(false);
+  });
+
+  it("repairs small slips, flags guesses, and counts unusable rows", () => {
+    const row = { rawName: "Jane Doe", date: "2026-02-07", time: "09:00", duration: 45 };
+    const value = parseWithSchema(
+      ocrResponseSchema,
+      {
+        appointments: [
+          { ...row, visitType: null, notes: null },
+          { ...row, time: "9:00" },
+          { ...row, time: "1:30 PM" },
+          { ...row, duration: 10 },
+          { ...row, time: "??" },
+          { ...row, date: "Tuesday" },
+          { ...row, rawName: "" }
+        ]
+      },
+      "ocr"
+    );
+
+    expect(value.appointments.map((a) => [a.time, a.duration, a.uncertain ?? false])).toEqual([
+      ["09:00", 45, false],
+      ["09:00", 45, false],
+      ["13:30", 45, false],
+      ["09:00", 15, true],
+      ["09:00", 45, true]
+    ]);
+    expect(value.skippedRows).toBe(2);
+    // The client re-checks what the server already cleaned; the count survives.
+    expect(parseWithSchema(ocrResponseSchema, value, "ocr").skippedRows).toBe(2);
   });
 
   it("rejects missing appointments field", () => {

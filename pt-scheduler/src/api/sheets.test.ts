@@ -249,4 +249,16 @@ describe("patient sheet snapshot", () => {
         );
         await expect(fetchPatientSnapshotFromSheet("sheet1")).rejects.toThrow("column header");
     });
+
+    it("keeps the evaluation status", async () => {
+        const fetchMock = vi.mocked(fetchWithTimeout);
+        fetchMock.mockReset();
+        fetchMock
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify({ values: [["id", "fullName", "status"], ["p1", "Jane Doe", "evaluation"]] }))
+            )
+            .mockImplementation(async () => new Response(JSON.stringify({ values: [] })));
+        const { patients } = await fetchPatientSnapshotFromSheet("sheet1");
+        expect(patients[0].status).toBe("evaluation");
+    });
 });

@@ -57,7 +57,7 @@ export function validateBody<T>(
  */
 export function validateResponse<T>(
   data: unknown,
-  schema: z.ZodType<T>,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
   context: string
 ): T {
   const result = schema.safeParse(data);

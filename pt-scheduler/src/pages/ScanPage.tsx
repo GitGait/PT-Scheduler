@@ -418,6 +418,11 @@ export function ScanPage() {
                 });
 
                 setResults(newResults);
+                if (response.skippedRows > 0) {
+                    setError(
+                        `${response.skippedRows} row${response.skippedRows === 1 ? "" : "s"} couldn't be read (no clear name or date). Check the screenshot and add ${response.skippedRows === 1 ? "it" : "them"} by hand.`
+                    );
+                }
 
                 // Run matching for each result
                 for (let i = 0; i < newResults.length; i++) {
@@ -477,7 +482,7 @@ export function ScanPage() {
         setResults((prev) =>
             prev.map((r, i) =>
                 i === index
-                    ? { ...r, skipped, confirmed: skipped ? false : Boolean(r.matchedPatientId) }
+                    ? { ...r, skipped, confirmed: !skipped && r.tier === "auto" && Boolean(r.matchedPatientId) }
                     : r
             )
         );
@@ -1014,7 +1019,7 @@ export function ScanPage() {
                             {/* Alternatives / Manual selection */}
                             {!result.confirmed && !result.isMatching && (
                                 <div className="mt-3">
-                                    {result.alternatives.length > 0 && !result.matchedPatientId && (
+                                    {result.alternatives.length > 0 && (
                                         <div className="mb-2">
                                             <p className="text-sm text-[var(--color-text-secondary)] mb-1">Possible matches:</p>
                                             <div className="flex flex-wrap gap-2">

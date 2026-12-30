@@ -633,6 +633,7 @@ export function SchedulePage() {
             visitType: source.visitType,
             personalCategory: source.personalCategory,
             title: source.title,
+            address: source.address,
             notes: source.notes,
             chipNote: source.chipNote,
             chipNotes: source.chipNotes,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchCandidate, type MatchCandidate } from "./matching";
+import { matchCandidate, matchPatient, type MatchCandidate } from "./matching";
 
 describe("matchCandidate", () => {
   const candidates: MatchCandidate[] = [
@@ -198,3 +198,38 @@ describe("matchCandidate", () => {
   });
 });
 
+describe("matchPatient certainty", () => {
+  const person = (id: string, fullName: string): MatchCandidate => ({ id, fullName, nicknames: [] });
+  const match = (name: string, people: MatchCandidate[]) => matchPatient(name, people, { skipAI: true });
+
+  it("asks when two patients fit, and offers only the real alternative", async () => {
+    const result = await match("GARCIA, MARIA", [
+      person("a", "Garcia, Maria A"),
+      person("l", "Garcia, Maria L"),
+      person("z", "Zed, Bob")
+    ]);
+    expect(result.tier).toBe("confirm");
+    expect(result.alternatives.map((a) => a.candidate.id)).toEqual(["l"]);
+  });
+
+  it("picks the exact name over a longer one that also fits", async () => {
+    const result = await match("GARCIA, MARIA", [person("a", "Garcia, Maria A"), person("m", "Maria Garcia")]);
+    expect(result.tier).toBe("auto");
+    expect(result.candidate?.id).toBe("m");
+  });
+
+  it("asks for two patients with the same name, and for a lone last name", async () => {
+    expect((await match("Doe, Jane", [person("1", "Doe, Jane"), person("2", "Jane Doe")])).tier).toBe("confirm");
+    expect((await match("Smith", [person("1", "Smith, John")])).tier).toBe("confirm");
+  });
+
+  it("asks when a similar-looking name is a close second", async () => {
+    const result = await match("Garcia, Marib", [person("o", "Garcia, Mario"), person("a", "Garcia, Maria")]);
+    expect(result.tier).not.toBe("auto");
+  });
+
+  it("still matches a clear single patient automatically", async () => {
+    const result = await match("SMITH, JOHN", [person("1", "John Smith"), person("2", "Jane Doe")]);
+    expect(result).toMatchObject({ tier: "auto", confidence: 100 });
+  });
+});

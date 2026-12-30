@@ -314,6 +314,19 @@ export const useAppointmentStore = create<AppointmentState & AppointmentActions>
                 appointments: state.appointments.filter((a) => a.id !== id),
             }));
 
+            // Queue the Google delete before anything else, so it still happens
+            // if the app is closed while the request below is waiting on signal.
+            const calendarId = useSyncStore.getState().calendarId;
+            const eventId = appointment?.calendarEventId;
+            const queueItemId =
+                calendarId && eventId
+                    ? await syncQueueDB.add({
+                          type: "delete",
+                          entity: "appointment",
+                          data: { entityId: id, calendarEventId: eventId },
+                      })
+                    : undefined;
+
             // Delete from local database
             await appointmentDB.delete(id);
 
@@ -343,25 +356,22 @@ export const useAppointmentStore = create<AppointmentState & AppointmentActions>
             // Delete calendar event mapping
             await db.calendarEvents.where("appointmentId").equals(id).delete();
 
-            // Immediately delete from Google Calendar if signed in (don't just queue it)
-            const calendarId = useSyncStore.getState().calendarId;
-            const eventId = appointment?.calendarEventId;
-
+            // Try Google right away if signed in; the queued copy is the backup.
             if (calendarId && eventId && isSignedIn()) {
                 try {
                     await deleteCalendarEvent(calendarId, eventId);
+                    if (queueItemId !== undefined) await syncQueueDB.remove(queueItemId);
                     await db.calendarEvents.delete(eventId);
                     // Calendar delete succeeded — no need to keep tracking
                     clearDeletedAppointmentId(id);
                 } catch (calErr) {
-                    // If calendar delete fails, queue it for retry
-                    // Keep the deleted tracking so sync won't re-import
-                    console.warn("Immediate calendar delete failed, queuing for retry:", calErr);
-                    await enqueueAppointmentSync("delete", id, eventId);
+                    // The queued delete will retry. Keep the deleted
+                    // tracking so sync won't re-import.
+                    console.warn("Immediate calendar delete failed, will retry:", calErr);
                 }
-            } else if (calendarId && eventId) {
-                // Not signed in, queue for later
-                await enqueueAppointmentSync("delete", id, eventId);
+            }
+            if (queueItemId !== undefined) {
+                await useSyncStore.getState().refreshPendingCount();
             }
         } catch (err) {
             set({ error: err instanceof Error ? err.message : "Failed to delete appointment" });

@@ -14,9 +14,63 @@ export const extractedAppointmentSchema = z.object({
   notes: z.string().optional()
 });
 
-export const ocrResponseSchema = z.object({
-  appointments: z.array(extractedAppointmentSchema)
-});
+/** "9:00", "9:00 AM", "1:30pm" -> "HH:mm"; null when it isn't a time. */
+function toClockTime(value: unknown): string | null {
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])?\.?m?\.?$/i.exec(String(value ?? "").trim());
+  if (!match) return null;
+  let hours = Number(match[1]);
+  const meridiem = match[3]?.toLowerCase();
+  if (meridiem) {
+    if (hours < 1 || hours > 12) return null;
+    hours = (hours % 12) + (meridiem === "p" ? 12 : 0);
+  }
+  if (hours > 23 || Number(match[2]) > 59) return null;
+  return `${String(hours).padStart(2, "0")}:${match[2]}`;
+}
+
+/**
+ * Tidy one row read by the AI. Small slips (a 10-minute visit, "9:00", a null
+ * field) are repaired, and guesses are marked uncertain so the user checks
+ * them. Returns null when there is no usable name or date.
+ */
+function repairOcrRow(row: unknown): z.infer<typeof extractedAppointmentSchema> | null {
+  if (!row || typeof row !== "object") return null;
+  const raw = row as Record<string, unknown>;
+  const text = (value: unknown) =>
+    typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+  const time = toClockTime(raw.time);
+  const minutes = raw.duration == null || raw.duration === "" ? NaN : Number(raw.duration);
+  const duration = Number.isFinite(minutes)
+    ? Math.min(240, Math.max(15, Math.round(minutes)))
+    : 60;
+  const guessed = time === null || (Number.isFinite(minutes) && duration !== minutes);
+
+  const result = extractedAppointmentSchema.safeParse({
+    rawName: text(raw.rawName),
+    visitType: text(raw.visitType),
+    date: text(raw.date),
+    time: time ?? "09:00",
+    duration,
+    uncertain: guessed || raw.uncertain === true || undefined,
+    notes: text(raw.notes)
+  });
+  return result.success ? result.data : null;
+}
+
+/** One bad row must not fail the whole scan; unusable rows are counted instead. */
+export const ocrResponseSchema = z
+  .object({
+    appointments: z.array(z.unknown()),
+    skippedRows: z.number().int().nonnegative().optional()
+  })
+  .transform(({ appointments, skippedRows = 0 }) => {
+    const usable = appointments.map(repairOcrRow).filter((row) => row !== null);
+    return {
+      appointments: usable,
+      skippedRows: skippedRows + appointments.length - usable.length
+    };
+  });
 
 export const optimizeStopSchema = z.object({
   locationId: z.string(),
@@ -212,7 +266,7 @@ export type DistanceMatrixRequest = z.infer<typeof distanceMatrixRequestSchema>;
 // =============================================================================
 
 export function parseWithSchema<T>(
-  schema: z.ZodType<T>,
+  schema: z.ZodType<T, z.ZodTypeDef, unknown>,
   data: unknown,
   context: string
 ): T {

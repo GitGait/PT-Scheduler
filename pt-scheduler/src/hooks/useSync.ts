@@ -57,6 +57,7 @@ const CALENDAR_METADATA_KEYS = {
     isPersonal: "ptSchedulerIsPersonal",
     personalCategory: "ptSchedulerPersonalCategory",
     personalTitle: "ptSchedulerPersonalTitle",
+    personalAddress: "ptSchedulerPersonalAddress",
     chipNote: "ptSchedulerChipNote",
     chipNoteColor: "ptSchedulerChipNoteColor",
 } as const;
@@ -963,6 +964,11 @@ function buildAppointmentRecord(
             metadata[CALENDAR_METADATA_KEYS.personalCategory]
         );
         appointmentRecord.title = metadata[CALENDAR_METADATA_KEYS.personalTitle] || event.summary || "";
+        // Events saved by older versions lack this key; keep the local address then.
+        const personalAddress = metadata[CALENDAR_METADATA_KEYS.personalAddress];
+        if (personalAddress !== undefined) {
+            appointmentRecord.address = personalAddress || undefined;
+        }
     }
 
     return appointmentRecord;

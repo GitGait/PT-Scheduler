@@ -122,7 +122,7 @@ export function SettingsPage() {
 
     const handleDiscardFailed = async () => {
         const confirmed = window.confirm(
-            `Discard ${failedCount} unsent change${failedCount === 1 ? "" : "s"}? They stay in the app but will not be sent to Google.`
+            `Discard ${failedCount} unsent change${failedCount === 1 ? "" : "s"}? They won't be sent to Google, and the next sync may replace them with what Google has. Deleted visits can come back.`
         );
         if (!confirmed) return;
         setQueueBusy(true);

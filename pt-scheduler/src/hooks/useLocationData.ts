@@ -16,6 +16,11 @@ export interface LegInfo {
     isRealDistance: boolean;
 }
 
+/** Cancelled visits aren't driven to, so they don't count toward the route. */
+function isDriveStop(appointment: Appointment): boolean {
+    return appointment.status !== "cancelled";
+}
+
 interface LocationDataResult {
     homeCoordinates: { lat: number; lng: number } | null;
     resolvedPatientCoordinates: Record<string, { lat: number; lng: number }>;
@@ -184,7 +189,7 @@ export function useLocationData(
     // effect so unrelated re-renders (other days' geocodes, map identity churn)
     // don't retrigger Distance Matrix calls.
     const selectedDaySignature = useMemo(() => {
-        const dayAppts = appointmentsByDay[selectedDate] ?? [];
+        const dayAppts = (appointmentsByDay[selectedDate] ?? []).filter(isDriveStop);
         return dayAppts
             .map((apt) => {
                 let coords: { lat: number; lng: number } | null = null;
@@ -218,7 +223,7 @@ export function useLocationData(
             const allUpdates: Record<string, { miles: number; minutes: number }> = {};
             let lastError: string | null = null;
 
-            const dayAppointments = appointmentsByDay[selectedDate] ?? [];
+            const dayAppointments = (appointmentsByDay[selectedDate] ?? []).filter(isDriveStop);
             if (dayAppointments.length === 0) return;
 
             // Build locations array: optionally home + all appointments with coordinates
@@ -363,6 +368,15 @@ export function useLocationData(
 
             for (let index = 0; index < dayAppointments.length; index += 1) {
                 const appointment = dayAppointments[index];
+                if (!isDriveStop(appointment)) {
+                    infoById[appointment.id] = {
+                        miles: null,
+                        minutes: null,
+                        fromHome: false,
+                        isRealDistance: false,
+                    };
+                    continue;
+                }
                 const currentCoords = isPersonalEvent(appointment)
                     ? (resolvedPatientCoordinates[appointment.id] ?? null)
                     : getPatientCoordinates(appointment.patientId);

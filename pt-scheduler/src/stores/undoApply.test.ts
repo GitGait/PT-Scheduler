@@ -221,6 +221,22 @@ describe("applyNextUndo", () => {
         expect(getDeletedAppointmentIds().has(restored[0].id)).toBe(false);
     });
 
+    it("queues the Google delete before trying it, and clears the queue on success", async () => {
+        mockSyncState.calendarId = "cal-1";
+        vi.mocked(isSignedIn).mockReturnValue(true);
+        let queuedDuringRequest = 0;
+        vi.mocked(deleteCalendarEvent).mockImplementation(async () => {
+            queuedDuringRequest = await db.syncQueue.where("status").equals("pending").count();
+        });
+
+        const id = await seedAppointment({ calendarEventId: "gcal-1" } as Partial<Appointment>);
+        await db.syncQueue.clear();
+        await useAppointmentStore.getState().delete(id);
+
+        expect(queuedDuringRequest).toBe(1);
+        expect(await db.syncQueue.count()).toBe(0);
+    });
+
     it("survives a range reload after undo when calendar sync IS configured", async () => {
         // With a calendar configured, create() flips the row to "pending" rather
         // than leaving it "local". loadByRange's merge preserves both, but this

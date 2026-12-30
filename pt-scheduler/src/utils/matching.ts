@@ -56,7 +56,8 @@ export function normalizeNameForMatch(value: string): string {
 }
 
 function tokenSet(value: string): Set<string> {
-  return new Set(normalizeNameForMatch(value).split(" "));
+  // Commas and periods aren't part of a name: "SMITH, JOHN" is "John Smith".
+  return new Set(normalizeNameForMatch(value.replace(/[.,]/g, " ")).split(" "));
 }
 
 function expandAliases(tokens: Set<string>): Set<string> {
@@ -72,6 +73,9 @@ function expandAliases(tokens: Set<string>): Set<string> {
   }
   return expanded;
 }
+
+// Shown for a good match that still needs the user to confirm it.
+const UNSURE_CONFIDENCE = 85;
 
 function getTier(confidence: number): MatchTier {
   if (confidence >= 90) return "auto";
@@ -228,17 +232,25 @@ export async function matchPatient(
   const stage1 = matchCandidate(rawName, candidates);
 
   if (stage1.confidence >= 90) {
-    // High confidence - auto tier
-    const alternatives = candidates
-      .filter((c) => c.id !== stage1.candidate?.id)
-      .slice(0, 3)
-      .map((c) => ({ candidate: c, confidence: matchCandidate(c.fullName, [c]).confidence }));
+    const strong = candidates
+      .map((c) => ({ candidate: c, confidence: matchCandidate(rawName, [c]).confidence }))
+      .filter((r) => r.confidence >= 90);
+    // Several patients can fit ("GARCIA, MARIA" fits both Maria A and Maria L).
+    // Only pick one without asking if its name is the only exact match.
+    const inputTokens = tokenSet(rawName);
+    const exact = strong.filter((r) => {
+      const tokens = tokenSet(r.candidate.fullName);
+      return tokens.size === inputTokens.size && [...tokens].every((t) => inputTokens.has(t));
+    });
+    const best = exact[0] ?? strong[0];
+    const isCertain =
+      inputTokens.size > 1 && (exact.length === 1 || (exact.length === 0 && strong.length === 1));
 
     return {
-      candidate: stage1.candidate,
-      confidence: stage1.confidence,
-      alternatives,
-      tier: "auto",
+      candidate: best.candidate,
+      confidence: isCertain ? best.confidence : UNSURE_CONFIDENCE,
+      alternatives: strong.filter((r) => r !== best).slice(0, 3),
+      tier: isCertain ? "auto" : "confirm",
     };
   }
 
@@ -256,6 +268,12 @@ export async function matchPatient(
     const alternatives = stage2.all
       .filter((r) => r.candidate.id !== bestCandidate?.id)
       .slice(0, 3);
+
+    // A close runner-up (Mario / Maria Garcia) needs the user to choose.
+    const hasRival = alternatives.some((r) => bestConfidence - r.confidence <= 10);
+    if (hasRival) {
+      bestConfidence = Math.min(bestConfidence, UNSURE_CONFIDENCE);
+    }
 
     return {
       candidate: bestCandidate,

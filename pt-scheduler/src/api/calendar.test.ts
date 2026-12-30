@@ -4,7 +4,7 @@ vi.mock("./auth", () => ({ getAccessToken: vi.fn(async () => "test-token") }));
 vi.mock("./request", () => ({ fetchWithTimeout: vi.fn() }));
 
 import { fetchWithTimeout } from "./request";
-import { calendarEventIdForAppointment, createCalendarEvent, listCalendarEvents } from "./calendar";
+import { calendarEventIdForAppointment, createCalendarEvent, deleteCalendarEvent, listCalendarEvents } from "./calendar";
 import type { Appointment } from "../types";
 
 const fetchMock = vi.mocked(fetchWithTimeout);
@@ -108,5 +108,16 @@ describe("listCalendarEvents", () => {
             .mockResolvedValueOnce(jsonResponse(500, {}));
 
         await expect(listCalendarEvents("cal", "min", "max")).rejects.toThrow("(500)");
+    });
+});
+
+describe("deleteCalendarEvent", () => {
+    it("treats an event Google already deleted as done", async () => {
+        for (const status of [404, 410]) {
+            fetchMock.mockResolvedValueOnce(jsonResponse(status, {}));
+            await expect(deleteCalendarEvent("cal", "ev")).resolves.toBeUndefined();
+        }
+        fetchMock.mockResolvedValueOnce(jsonResponse(500, {}));
+        await expect(deleteCalendarEvent("cal", "ev")).rejects.toThrow("(500)");
     });
 });
