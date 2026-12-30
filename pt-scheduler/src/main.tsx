@@ -16,6 +16,11 @@ void geocodeCacheDB.purgeExpired().catch((err) => {
     )
 })
 
+// Ask the browser not to clear the app's data when the device runs low on space.
+void navigator.storage?.persist?.().catch(() => {
+    // Not supported or refused; nothing else to do.
+})
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

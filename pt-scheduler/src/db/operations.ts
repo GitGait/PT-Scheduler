@@ -26,6 +26,12 @@ export function trackDeletedPatientId(id: string): void {
     localStorage.setItem(DELETED_PATIENTS_KEY, JSON.stringify([...ids]));
 }
 
+export function clearDeletedPatientId(id: string): void {
+    const ids = getDeletedPatientIds();
+    if (!ids.delete(id)) return;
+    localStorage.setItem(DELETED_PATIENTS_KEY, JSON.stringify([...ids]));
+}
+
 export function getDeletedPatientIds(): Set<string> {
     try {
         const raw = localStorage.getItem(DELETED_PATIENTS_KEY);
@@ -225,6 +231,11 @@ export const appointmentDB = {
             updatedAt: now,
         });
         return id;
+    },
+
+    /** Get every appointment */
+    async getAll(): Promise<Appointment[]> {
+        return db.appointments.toArray();
     },
 
     /** Get appointment by ID */

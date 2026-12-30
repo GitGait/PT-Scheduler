@@ -262,6 +262,60 @@ export type ExtractPatientRequest = z.infer<typeof extractPatientRequestSchema>;
 export type DistanceMatrixRequest = z.infer<typeof distanceMatrixRequestSchema>;
 
 // =============================================================================
+// Backup File
+// =============================================================================
+
+// Checks what the app relies on and keeps every other field as it was saved.
+const recordDates = { createdAt: z.coerce.date(), updatedAt: z.coerce.date() };
+const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+export const backupFileSchema = z.object({
+  app: z.literal("pt-scheduler"),
+  version: z.literal(1, {
+    errorMap: () => ({ message: "made by a newer version of the app; update the app first" })
+  }),
+  exportedAt: z.coerce.date(),
+  patients: z.array(
+    z.object({
+      id: z.string().min(1),
+      fullName: z.string(),
+      nicknames: z.array(z.string()).default([]),
+      phoneNumbers: z.array(phoneEntrySchema).default([]),
+      alternateContacts: z.array(alternateContactSchema).default([]),
+      address: z.string().default(""),
+      status: z.enum(["active", "discharged", "evaluation", "for-other-pt"]),
+      notes: z.string().default(""),
+      forOtherPtAt: z.coerce.date().optional(),
+      ...recordDates
+    }).passthrough()
+  ),
+  appointments: z.array(
+    z.object({
+      id: z.string().min(1),
+      patientId: z.string().min(1),
+      date: isoDateSchema,
+      startTime: z.string().regex(/^\d{2}:\d{2}$/),
+      duration: z.number().positive(),
+      status: z.enum(["scheduled", "completed", "cancelled", "no-show", "on-hold"]),
+      visitType: z.string().nullable().default(null),
+      ...recordDates
+    }).passthrough()
+  ),
+  dayNotes: z.array(
+    z.object({ id: z.string().min(1), date: isoDateSchema, text: z.string(), ...recordDates }).passthrough()
+  ),
+  visitTypes: z.array(
+    z.object({ code: z.string().min(1), label: z.string(), bg: z.string(), ...recordDates }).passthrough()
+  ),
+  quickNotes: z.array(z.object({ id: z.string(), text: z.string(), updatedAt: z.coerce.date() })),
+  settings: z.object({
+    spreadsheetId: z.string(),
+    calendarId: z.string(),
+    homeBase: z.object({ address: z.string(), lat: z.number(), lng: z.number() })
+  })
+});
+
+// =============================================================================
 // Parsing Helper
 // =============================================================================
 

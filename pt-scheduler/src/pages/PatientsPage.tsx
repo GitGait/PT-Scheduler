@@ -12,17 +12,18 @@ import {
     removeDuplicatePatientRowsInSheet,
     syncPatientToSheetByStatus,
 } from "../api/sheets";
-import { patientDB, syncQueueDB } from "../db/operations";
+import { appointmentDB, patientDB, syncQueueDB } from "../db/operations";
 import { dedupeLocalPatients } from "../db/patientDedupe";
 import { Search, Phone, X, Plus, Navigation, LogOut, RotateCcw, Trash2 } from "lucide-react";
 import { startOfWeek, endOfWeek } from "date-fns";
-import type { Patient, PatientStatus } from "../types";
+import type { Appointment, Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
 import { AlternateContactsEditor, cleanAlternateContacts } from "../components/ui/AlternateContactsEditor";
 import { PERSONAL_PATIENT_ID } from "../utils/personalEventColors";
 import { confirmPatientDelete } from "../utils/patientName";
 import { joinEmailToNotes } from "../utils/chipNoteText";
 import { findPossibleDuplicates } from "../utils/matching";
+import { formatVisitDate, formatVisitTime, summarizeVisits, type VisitSummary } from "../utils/scheduling";
 import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 
 type PatientTab = "current" | "for-other-pt" | "discharged";
@@ -116,6 +117,17 @@ function formatCleanupStatusTime(value: string): string {
     return parsed.toLocaleString();
 }
 
+/** "Last Tue, Dec 23 · Next Fri, Jan 2, 9:00 AM · 14 visits" */
+function describeVisits({ last, next, count }: VisitSummary): string {
+    return [
+        last && `Last ${formatVisitDate(last.date)}`,
+        next && `Next ${formatVisitDate(next.date)}, ${formatVisitTime(next.startTime)}`,
+        count > 0 && `${count} visit${count === 1 ? "" : "s"}`,
+    ]
+        .filter(Boolean)
+        .join(" · ");
+}
+
 export function PatientsPage() {
     const {
         patients,
@@ -157,6 +169,28 @@ export function PatientsPage() {
             loadAll();
         }
     }, [searchQuery, search, loadAll]);
+
+    const [visitLines, setVisitLines] = useState<Map<string, string>>(new Map());
+    useEffect(() => {
+        let cancelled = false;
+        const load = async () => {
+            const byPatient = new Map<string, Appointment[]>();
+            for (const visit of await appointmentDB.getAll()) {
+                const visits = byPatient.get(visit.patientId);
+                if (visits) visits.push(visit);
+                else byPatient.set(visit.patientId, [visit]);
+            }
+            if (cancelled) return;
+            setVisitLines(new Map([...byPatient].map(([id, visits]) => [id, describeVisits(summarizeVisits(visits))])));
+        };
+        const reload = () => void load().catch((err) => console.error("Loading visits failed:", err));
+        reload();
+        window.addEventListener("pt-scheduler:appointments-synced", reload);
+        return () => {
+            cancelled = true;
+            window.removeEventListener("pt-scheduler:appointments-synced", reload);
+        };
+    }, []);
 
     const filteredPatients = patients
         .filter((p) => {
@@ -751,6 +785,11 @@ export function PatientsPage() {
                                     title={patient.fullName}
                                     subtitle={patient.facilityName ? `${patient.facilityName} — ${patient.address || "No address"}` : patient.address || "No address"}
                                 />
+                                {visitLines.get(patient.id) && (
+                                    <p className="-mt-2 text-sm text-[var(--color-text-secondary)]">
+                                        {visitLines.get(patient.id)}
+                                    </p>
+                                )}
                             </Link>
                             <div className="flex flex-wrap items-center gap-3 mt-2">
                                 {patient.phoneNumbers[0]?.number && (

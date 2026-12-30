@@ -4,6 +4,7 @@ import { usePatientStore } from "../stores";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { AlternateContactsEditor, cleanAlternateContacts } from "../components/ui/AlternateContactsEditor";
+import { VisitHistoryCard } from "../components/VisitHistoryCard";
 import type { Patient, PatientStatus } from "../types";
 import type { AlternateContact } from "../utils/validation";
 import { Phone, Navigation, Edit2, X, Trash2, Mail } from "lucide-react";
@@ -564,6 +565,8 @@ export function PatientDetailPage() {
                         <p className="text-[var(--color-text-primary)] whitespace-pre-wrap">{patient.notes}</p>
                     </Card>
                 )}
+
+                <VisitHistoryCard key={patient.id} patientId={patient.id} />
 
                 {statusMessage?.patientId === patient.id && (
                     <div

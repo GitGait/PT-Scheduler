@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { usePatientStore, useSyncStore, useThemeStore, type ThemeMode } from "../stores";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
+import { BackupSettingsCard } from "../components/settings/BackupSettingsCard";
 import { VisitTypeSettingsCard } from "../components/settings/VisitTypeSettingsCard";
 import { initAuth, isSignedIn, signIn, signOut, getAccessToken, reloadGoogleIdentityScript, AUTH_STATE_CHANGED_EVENT } from "../api/auth";
 import { fetchPatientSnapshotFromSheet } from "../api/sheets";
@@ -631,6 +632,8 @@ export function SettingsPage() {
                     {importing ? "Importing..." : "Import Patients Now"}
                 </Button>
             </Card>
+
+            <BackupSettingsCard />
 
             <VisitTypeSettingsCard />
 

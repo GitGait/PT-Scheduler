@@ -2,6 +2,9 @@
  * Shared scheduling utilities for time, distance, and visit type handling.
  */
 
+import { format } from "date-fns";
+import type { Appointment } from "../types";
+
 // Home Base Configuration
 // Note: Home base should be configured via Settings page and stored in localStorage.
 // The environment variables provide fallback defaults.
@@ -314,4 +317,47 @@ export function isIOS(): boolean {
     if (typeof navigator === "undefined") return false;
     return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+// =============================================================================
+// Visit history
+// =============================================================================
+
+/** "Tue, Dec 30", with the year added when it isn't this year. */
+export function formatVisitDate(date: string): string {
+    const parsed = parseLocalDate(date);
+    return format(parsed, parsed.getFullYear() === new Date().getFullYear() ? "EEE, MMM d" : "EEE, MMM d, yyyy");
+}
+
+/** "9:30 AM" */
+export function formatVisitTime(startTime: string): string {
+    return format(new Date(`2000-01-01T${startTime}`), "h:mm a");
+}
+
+/** Done, or its start time has passed. */
+export function isPastVisit(visit: Appointment, now: Date = new Date()): boolean {
+    return visit.status === "completed" || new Date(`${visit.date}T${visit.startTime}`) <= now;
+}
+
+export interface VisitSummary {
+    last?: Appointment;
+    next?: Appointment;
+    /** Past visits, leaving out cancelled, no-show and on-hold ones. */
+    count: number;
+}
+
+/** A patient's last and next visit. Unmarked past visits count as done. */
+export function summarizeVisits(visits: Appointment[], now: Date = new Date()): VisitSummary {
+    const summary: VisitSummary = { count: 0 };
+    const startOf = (v: Appointment) => `${v.date}T${v.startTime}`;
+    for (const visit of visits) {
+        if (visit.status !== "scheduled" && visit.status !== "completed") continue;
+        if (isPastVisit(visit, now)) {
+            summary.count += 1;
+            if (!summary.last || startOf(visit) > startOf(summary.last)) summary.last = visit;
+        } else if (!summary.next || startOf(visit) < startOf(summary.next)) {
+            summary.next = visit;
+        }
+    }
+    return summary;
 }
