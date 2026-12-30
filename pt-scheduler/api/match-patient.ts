@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { buildMatchPrompt } from "./_prompts.js";
 import { requireEnv } from "./_env.js";
-import { cors, requirePost } from "./_cors.js";
+import { cors, requirePost, requireSignedIn } from "./_cors.js";
 
 interface MatchRequest {
     ocrName: string;
@@ -20,6 +20,7 @@ export default async function handler(
     // Handle CORS preflight
     if (cors(req, res)) return;
     if (requirePost(req, res)) return;
+    if (await requireSignedIn(req, res)) return;
 
     try {
         const { ocrName, candidateNames } = req.body as MatchRequest;
@@ -74,7 +75,7 @@ export default async function handler(
 
         res.status(200).json(parsed);
     } catch (error) {
-        console.error("Match patient error:", error);
+        console.error("Match patient error:", error instanceof SyntaxError ? "invalid JSON from AI" : error);
         res.status(500).json({ error: "Internal server error" });
     }
 }

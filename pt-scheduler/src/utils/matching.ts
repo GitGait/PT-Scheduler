@@ -1,3 +1,4 @@
+import { getApiHeaders } from "../api/auth";
 import Fuse from "fuse.js";
 import { fetchWithTimeout } from "../api/request";
 
@@ -171,7 +172,7 @@ async function aiMatch(
 
     const response = await fetchWithTimeout("/api/match-patient", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await getApiHeaders(),
       body: JSON.stringify({ ocrName: rawName, candidateNames }),
     });
 

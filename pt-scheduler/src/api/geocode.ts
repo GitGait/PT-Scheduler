@@ -1,3 +1,4 @@
+import { getApiHeaders } from "./auth";
 import type { GeocodeResponse } from "../types";
 import { fetchJsonWithTimeout } from "./request";
 import { geocodeResponseSchema, parseWithSchema } from "../utils/validation";
@@ -28,7 +29,7 @@ export async function geocodeAddress(address: string): Promise<GeocodeResponse> 
         "/api/geocode",
         {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: await getApiHeaders(),
             body: JSON.stringify({ address }),
         },
         "Geocoding failed",

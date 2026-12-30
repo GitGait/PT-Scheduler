@@ -7,7 +7,7 @@
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { cors, requirePost } from "./_cors.js";
+import { cors, requirePost, requireSignedIn } from "./_cors.js";
 import { requireEnv } from "./_env.js";
 import { buildOCRPrompt } from "./_prompts.js";
 import {
@@ -28,6 +28,7 @@ export default async function handler(
 
   // Validate method
   if (requirePost(req, res)) return;
+  if (await requireSignedIn(req, res)) return;
 
   // Validate request body
   const body = validateBody(req.body, ocrRequestSchema, res);
@@ -95,7 +96,7 @@ export default async function handler(
       }
 
       if (finishReason === "length") {
-        console.error("OCR response truncated at max_tokens. Content head:", content.slice(0, 500));
+        console.error("OCR response truncated at max_tokens");
         res.status(502).json({
           error: "Schedule too large — try cropping the image to one week at a time.",
           code: "RESPONSE_TRUNCATED"
@@ -119,11 +120,11 @@ export default async function handler(
             try {
               parsed = JSON.parse(content.slice(first, last + 1));
             } catch {
-              console.error("OCR parse failure, content was:", content.slice(0, 2000));
+              console.error("OCR parse failure, response length:", content.length);
               throw new Error("Could not parse response as JSON");
             }
           } else {
-            console.error("OCR parse failure, content was:", content.slice(0, 2000));
+            console.error("OCR parse failure, response length:", content.length);
             throw new Error("Could not parse response as JSON");
           }
         }
@@ -147,7 +148,7 @@ export default async function handler(
       throw err;
     }
   } catch (err) {
-    console.error("OCR handler error:", err);
+    console.error("OCR handler error:", err instanceof SyntaxError ? "invalid JSON from AI" : err);
 
     res.status(500).json({
       error: err instanceof Error ? err.message : "Internal server error",

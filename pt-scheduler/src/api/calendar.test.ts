@@ -4,7 +4,7 @@ vi.mock("./auth", () => ({ getAccessToken: vi.fn(async () => "test-token") }));
 vi.mock("./request", () => ({ fetchWithTimeout: vi.fn() }));
 
 import { fetchWithTimeout } from "./request";
-import { calendarEventIdForAppointment, createCalendarEvent } from "./calendar";
+import { calendarEventIdForAppointment, createCalendarEvent, listCalendarEvents } from "./calendar";
 import type { Appointment } from "../types";
 
 const fetchMock = vi.mocked(fetchWithTimeout);
@@ -77,5 +77,36 @@ describe("createCalendarEvent", () => {
         fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "Backend Error" } }));
 
         await expect(createCalendarEvent("cal", appointment, "Jane Doe")).rejects.toThrow("Backend Error");
+    });
+});
+
+describe("listCalendarEvents", () => {
+    const item = (id: string) => ({
+        id,
+        start: { dateTime: "2026-12-07T09:00:00Z" },
+        end: { dateTime: "2026-12-07T10:00:00Z" },
+    });
+
+    beforeEach(() => {
+        fetchMock.mockReset();
+    });
+
+    it("follows result pages until the last one", async () => {
+        fetchMock
+            .mockResolvedValueOnce(jsonResponse(200, { items: [item("a")], nextPageToken: "page2" }))
+            .mockResolvedValueOnce(jsonResponse(200, { items: [item("b")] }));
+
+        const events = await listCalendarEvents("cal", "min", "max");
+
+        expect(events.map((e) => e.googleEventId)).toEqual(["a", "b"]);
+        expect(String(fetchMock.mock.calls[1][0])).toContain("pageToken=page2");
+    });
+
+    it("throws instead of returning a partial list when a later page fails", async () => {
+        fetchMock
+            .mockResolvedValueOnce(jsonResponse(200, { items: [item("a")], nextPageToken: "page2" }))
+            .mockResolvedValueOnce(jsonResponse(500, {}));
+
+        await expect(listCalendarEvents("cal", "min", "max")).rejects.toThrow("(500)");
     });
 });

@@ -11,6 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import handler from "./distance-matrix";
 
+// The sign-in check has its own tests in _cors.test.ts.
+vi.mock("./_cors.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("./_cors")>()),
+    requireSignedIn: vi.fn(async () => false),
+}));
+
 type MockResponse = {
     status: ReturnType<typeof vi.fn>;
     json: ReturnType<typeof vi.fn>;

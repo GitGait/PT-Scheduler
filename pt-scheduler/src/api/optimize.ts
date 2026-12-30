@@ -1,3 +1,4 @@
+import { getApiHeaders } from "./auth";
 import type { OptimizeResponse } from "../types";
 import { fetchJsonWithTimeout } from "./request";
 import { optimizeResponseSchema, parseWithSchema } from "../utils/validation";
@@ -29,7 +30,7 @@ export async function optimizeRoute(
     "/api/optimize",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await getApiHeaders(),
       body: JSON.stringify({ locations, startLocation })
     },
     "Route optimization failed"

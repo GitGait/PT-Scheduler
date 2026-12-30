@@ -11,6 +11,7 @@ import {
     parseAdditionalPhonesField,
     parseVisitTypeRow,
     buildVisitTypeRowForHeaders,
+    fetchPatientSnapshotFromSheet,
     fetchQuickNoteFromSheet,
     upsertQuickNoteToSheet,
 } from "./sheets";
@@ -236,5 +237,16 @@ describe("quick notes sheet sync", () => {
             ["id", "text", "updatedAt"],
             ["default", "0123", "2026-12-04T15:00:00.000Z"],
         ]);
+    });
+});
+
+describe("patient sheet snapshot", () => {
+    it("throws when the id header is missing instead of reporting no patients", async () => {
+        const fetchMock = vi.mocked(fetchWithTimeout);
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValueOnce(
+            new Response(JSON.stringify({ values: [["patient", "fullName"], ["p1", "Jane Doe"]] }))
+        );
+        await expect(fetchPatientSnapshotFromSheet("sheet1")).rejects.toThrow("column header");
     });
 });

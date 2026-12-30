@@ -7,6 +7,7 @@ import * as operations from "../db/operations";
 // Module-level mocks
 // ---------------------------------------------------------------------------
 
+vi.mock("./auth", () => ({ getApiHeaders: vi.fn(async () => ({})) }));
 vi.mock("./request", () => ({
     fetchJsonWithTimeout: vi.fn(),
 }));

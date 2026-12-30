@@ -10,7 +10,7 @@
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { cors, requirePost } from "./_cors.js";
+import { cors, requirePost, requireSignedIn } from "./_cors.js";
 import { requireEnv } from "./_env.js";
 import {
     distanceMatrixRequestSchema,
@@ -27,6 +27,7 @@ export default async function handler(
 ): Promise<void> {
     if (cors(req, res)) return;
     if (requirePost(req, res)) return;
+    if (await requireSignedIn(req, res)) return;
 
     const body = validateBody(req.body, distanceMatrixRequestSchema, res);
     if (!body) return;

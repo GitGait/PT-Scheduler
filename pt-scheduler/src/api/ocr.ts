@@ -1,3 +1,4 @@
+import { getApiHeaders } from "./auth";
 import type { OCRResponse } from "../types";
 import { fetchJsonWithTimeout } from "./request";
 import { ocrResponseSchema, parseWithSchema } from "../utils/validation";
@@ -20,7 +21,7 @@ export async function processScreenshot(
     "/api/ocr",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await getApiHeaders(),
       body: JSON.stringify({
         image: imageBase64,
         targetWeekStart,

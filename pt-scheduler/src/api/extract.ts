@@ -1,3 +1,4 @@
+import { getApiHeaders } from "./auth";
 import { fetchJsonWithTimeout } from "./request";
 import { extractPatientResponseSchema, parseWithSchema } from "../utils/validation";
 
@@ -9,7 +10,7 @@ export async function extractPatient(referralText: string) {
         "/api/extract-patient",
         {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: await getApiHeaders(),
             body: JSON.stringify({ referralText })
         },
         "Patient extraction failed"

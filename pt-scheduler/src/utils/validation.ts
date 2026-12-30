@@ -109,6 +109,7 @@ export const calendarEventListItemSchema = z.object({
 
 export const calendarEventListResponseSchema = z.object({
   items: z.array(calendarEventListItemSchema).default([]),
+  nextPageToken: z.string().optional(),
 });
 
 // =============================================================================

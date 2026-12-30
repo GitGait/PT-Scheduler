@@ -7,7 +7,7 @@
  */
 
 import type { VercelRequest, VercelResponse } from "@vercel/node";
-import { cors, requirePost } from "./_cors.js";
+import { cors, requirePost, requireSignedIn } from "./_cors.js";
 import { requireEnv } from "./_env.js";
 import { buildExtractPatientPrompt } from "./_prompts.js";
 import {
@@ -25,6 +25,7 @@ export default async function handler(
 ): Promise<void> {
     if (cors(req, res)) return;
     if (requirePost(req, res)) return;
+    if (await requireSignedIn(req, res)) return;
 
     const body = validateBody(req.body, extractPatientRequestSchema, res);
     if (!body) return;
@@ -81,7 +82,7 @@ export default async function handler(
             }
 
             if (finishReason === "length") {
-                console.error("Extract-patient response truncated at max_tokens. Content head:", content.slice(0, 500));
+                console.error("Extract-patient response truncated at max_tokens");
                 res.status(502).json({
                     error: "Referral text too long — try pasting a shorter excerpt.",
                     code: "RESPONSE_TRUNCATED"
@@ -104,11 +105,11 @@ export default async function handler(
                         try {
                             parsed = JSON.parse(content.slice(first, last + 1));
                         } catch {
-                            console.error("Extract-patient parse failure, content was:", content.slice(0, 2000));
+                            console.error("Extract-patient parse failure, response length:", content.length);
                             throw new Error("Could not parse response as JSON");
                         }
                     } else {
-                        console.error("Extract-patient parse failure, content was:", content.slice(0, 2000));
+                        console.error("Extract-patient parse failure, response length:", content.length);
                         throw new Error("Could not parse response as JSON");
                     }
                 }
@@ -126,7 +127,7 @@ export default async function handler(
             throw err;
         }
     } catch (err) {
-        console.error("Extract patient handler error:", err);
+        console.error("Extract patient handler error:", err instanceof SyntaxError ? "invalid JSON from AI" : err);
         res.status(500).json({
             error: err instanceof Error ? err.message : "Internal server error",
             code: "INTERNAL_ERROR"

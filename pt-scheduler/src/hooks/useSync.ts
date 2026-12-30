@@ -31,7 +31,8 @@ import { reconcileDayNotesFromSheetSnapshot, reconcileQuickNoteFromSheet } from 
 import { reconcileVisitTypesFromSheetSnapshot } from "../db/visitTypeSheetSync";
 import { useVisitTypeStore } from "../stores/visitTypeStore";
 import { syncQueueDB, getSyncRetryDelayMs, getDeletedPatientIds, getDeletedAppointmentIds, cleanExpiredDeletedAppointmentIds } from "../db/operations";
-import type { AppointmentStatus, SyncQueueItem, VisitType } from "../types";
+import type { CalendarSyncedEvent } from "../api/calendar";
+import type { Appointment, AppointmentStatus, SyncQueueItem, VisitType } from "../types";
 import { isPlausibleVisitTypeCode } from "../utils/visitTypeCodes";
 import { PERSONAL_PATIENT_ID, parsePersonalCategory } from "../utils/personalEventColors";
 
@@ -43,6 +44,7 @@ const APPOINTMENT_BACKFILL_COOLDOWN_MS = 5 * 60 * 1000;
 const CALENDAR_POLL_INTERVAL_MS = 120000; // 2 minutes
 const CALENDAR_LOOKBACK_DAYS = 30;
 const CALENDAR_LOOKAHEAD_DAYS = 365;
+const PAST_VISITS_RESTORE_DAYS = 730;
 const CALENDAR_METADATA_KEYS = {
     appointmentId: "ptSchedulerAppointmentId",
     patientId: "ptSchedulerPatientId",
@@ -70,6 +72,7 @@ export const VISIT_TYPES_SYNCED_EVENT = "pt-scheduler:visit-types-synced";
 export const QUICK_NOTE_SYNCED_EVENT = "pt-scheduler:quick-note-synced";
 export const REQUEST_SYNC_EVENT = "pt-scheduler:request-sync";
 const LAST_SHEETS_SYNC_KEY_PREFIX = "ptScheduler.lastSheetsAutoSync.";
+const PAST_VISITS_RESTORED_KEY_PREFIX = "ptScheduler.pastVisitsRestored.";
 const LAST_APPOINTMENT_BACKFILL_KEY_PREFIX = "ptScheduler.lastCalendarBackfill.";
 
 export function useSync(config: SyncConfig | null) {
@@ -98,11 +101,16 @@ export function useSync(config: SyncConfig | null) {
             }
 
             const snapshot = await fetchPatientSnapshotFromSheet(config.spreadsheetId);
-            await reconcilePatientsFromSheetSnapshot(config.spreadsheetId, snapshot.patients, {
+            const result = await reconcilePatientsFromSheetSnapshot(config.spreadsheetId, snapshot.patients, {
                 keepStatuses: snapshot.missingStatuses,
             });
 
             await loadAll();
+            if (result.blockedDeletes > 0) {
+                throw new Error(
+                    `Your Google Sheet is missing ${result.blockedDeletes} patients at once, so they were kept in the app. Check the sheet. If you removed them on purpose, use Import Patients Now in Settings.`
+                );
+            }
             markSheetsAutoSyncRun(config.spreadsheetId);
             setLastSyncError(null);
         } catch (err) {
@@ -198,11 +206,7 @@ export function useSync(config: SyncConfig | null) {
             // Clean expired deleted-appointment entries on the natural 2-min sync cadence
             cleanExpiredDeletedAppointmentIds();
             const deletedAppointmentIds = getDeletedAppointmentIds();
-            const now = new Date();
-            const timeMin = new Date(now);
-            timeMin.setDate(timeMin.getDate() - CALENDAR_LOOKBACK_DAYS);
-            const timeMax = new Date(now);
-            timeMax.setDate(timeMax.getDate() + CALENDAR_LOOKAHEAD_DAYS);
+            const { timeMin, timeMax } = getCalendarSyncWindow();
 
             const events = await listCalendarEvents(
                 config.calendarId,
@@ -217,12 +221,6 @@ export function useSync(config: SyncConfig | null) {
                     continue;
                 }
 
-                const durationMinutes = Math.max(
-                    15,
-                    Math.round((end.getTime() - start.getTime()) / 60000)
-                );
-                const appointmentDate = toLocalIsoDate(start);
-                const appointmentStartTime = toLocalTime(start);
                 const metadata = event.privateMetadata ?? {};
 
                 const appointmentIdFromMetadata = metadata[CALENDAR_METADATA_KEYS.appointmentId];
@@ -291,8 +289,6 @@ export function useSync(config: SyncConfig | null) {
                     }
                 }
 
-                const status = parseAppointmentStatus(metadata[CALENDAR_METADATA_KEYS.status]);
-                const visitType = parseVisitType(metadata[CALENDAR_METADATA_KEYS.visitType]);
                 const existing = await db.appointments.get(appointmentId);
 
                 // Skip overwriting appointments with pending local changes.
@@ -315,78 +311,12 @@ export function useSync(config: SyncConfig | null) {
                     continue;
                 }
 
-                // Parse chipNotes from calendar metadata — supports both
-                // new JSON array format and old plain-string format.
-                const rawChipNote = metadata[CALENDAR_METADATA_KEYS.chipNote];
-                // An empty string means the note was deliberately cleared; an
-                // absent key means the event predates chip-note metadata, so
-                // local data still wins.
-                const chipNoteCleared = rawChipNote === "";
-                let chipNotes: string[] | undefined;
-                if (rawChipNote) {
-                    try {
-                        const parsed: unknown = JSON.parse(rawChipNote);
-                        if (Array.isArray(parsed) && parsed.every((v): v is string => typeof v === "string")) {
-                            chipNotes = parsed;
-                        }
-                    } catch {
-                        // Legacy plain-string format
-                        chipNotes = [rawChipNote];
-                    }
-                }
-                // Fall back to existing local data
-                if (!chipNotes?.length && !chipNoteCleared) {
-                    chipNotes = existing?.chipNotes ?? (existing?.chipNote ? [existing.chipNote] : undefined);
-                }
-
-                // Parse chipNoteColor from calendar metadata
-                const rawChipNoteColor = metadata[CALENDAR_METADATA_KEYS.chipNoteColor];
-                const chipNoteColorCleared = rawChipNoteColor === "";
-                const chipNoteColor = chipNoteColorCleared
-                    ? undefined
-                    : rawChipNoteColor || existing?.chipNoteColor || undefined;
-
-                const appointmentRecord: Record<string, unknown> = {
-                    id: appointmentId,
-                    patientId,
-                    date: appointmentDate,
-                    startTime: appointmentStartTime,
-                    duration: Number.isFinite(durationMinutes) ? durationMinutes : 60,
-                    status,
-                    visitType,
-                    syncStatus: "synced" as const,
-                    calendarEventId: event.googleEventId,
-                    notes: event.description,
-                    createdAt: existing?.createdAt ?? new Date(),
-                    updatedAt: new Date(),
-                };
-
-                // Only include chipNotes when they have values — passing
-                // undefined to Dexie's .update() deletes the property. When the
-                // remote explicitly cleared them, that deletion is what we want.
-                if (chipNotes?.length) {
-                    appointmentRecord.chipNotes = chipNotes;
-                } else if (chipNoteCleared) {
-                    appointmentRecord.chipNotes = undefined;
-                    appointmentRecord.chipNote = undefined;
-                }
-                if (chipNoteColor) {
-                    appointmentRecord.chipNoteColor = chipNoteColor;
-                } else if (chipNoteColorCleared) {
-                    appointmentRecord.chipNoteColor = undefined;
-                }
-
-                if (isPersonalEvent) {
-                    appointmentRecord.personalCategory = parsePersonalCategory(
-                        metadata[CALENDAR_METADATA_KEYS.personalCategory]
-                    );
-                    appointmentRecord.title = metadata[CALENDAR_METADATA_KEYS.personalTitle] || event.summary || "";
-                }
+                const appointmentRecord = buildAppointmentRecord(event, appointmentId, patientId, existing);
 
                 if (existing) {
                     await db.appointments.update(appointmentId, appointmentRecord);
                 } else {
-                    await db.appointments.add(appointmentRecord as unknown as import("../types").Appointment);
+                    await db.appointments.add(appointmentRecord as unknown as Appointment);
                 }
                 importedAny = true;
 
@@ -434,6 +364,13 @@ export function useSync(config: SyncConfig | null) {
 
                 // If the calendar event no longer exists, delete the local appointment
                 if (!calendarEventIds.has(appointment.calendarEventId)) {
+                    // Only trust "missing" for events that live in this calendar.
+                    // After switching calendars, older visits are in the previous
+                    // one and must stay.
+                    const mapping = await db.calendarEvents.get(appointment.calendarEventId);
+                    if (mapping?.calendarId !== config.calendarId) {
+                        continue;
+                    }
                     await db.appointments.delete(appointment.id);
                     await db.calendarEvents.where("appointmentId").equals(appointment.id).delete();
                     deletedAny = true;
@@ -451,6 +388,65 @@ export function useSync(config: SyncConfig | null) {
         }
     }, [config?.calendarId, loadAll]);
 
+    /**
+     * One time per calendar: bring back past visits an earlier version removed
+     * from this device when they turned 30 days old. Only adds app-made visits
+     * that are missing here, and never creates patients.
+     */
+    const restorePastVisitsFromCalendar = useCallback(async () => {
+        if (!config?.calendarId || !isSignedIn()) return;
+        const doneKey = `${PAST_VISITS_RESTORED_KEY_PREFIX}${config.calendarId}`;
+        if (window.localStorage.getItem(doneKey)) return;
+
+        try {
+            if ((await db.patients.count()) === 0) return; // not synced yet; try next time
+
+            const { timeMin: timeMax } = getCalendarSyncWindow();
+            const timeMin = new Date(timeMax);
+            timeMin.setDate(timeMin.getDate() - PAST_VISITS_RESTORE_DAYS);
+            const events = await listCalendarEvents(
+                config.calendarId,
+                timeMin.toISOString(),
+                timeMax.toISOString()
+            );
+            const deletedPatientIds = getDeletedPatientIds();
+            const deletedAppointmentIds = getDeletedAppointmentIds();
+
+            let restored = 0;
+            for (const event of events) {
+                const appointmentId = event.privateMetadata[CALENDAR_METADATA_KEYS.appointmentId];
+                let patientId: string | null = event.privateMetadata[CALENDAR_METADATA_KEYS.patientId] ?? null;
+                if (!appointmentId || !patientId || deletedAppointmentIds.has(appointmentId)) continue;
+                if (deletedPatientIds.has(patientId)) continue;
+                if (patientId !== PERSONAL_PATIENT_ID && !(await db.patients.get(patientId))) {
+                    patientId = await resolvePatientIdFromEventSummary(event.summary);
+                    if (!patientId) continue;
+                }
+                if (await db.appointments.get(appointmentId)) continue;
+
+                await db.appointments.add(
+                    buildAppointmentRecord(event, appointmentId, patientId) as unknown as Appointment
+                );
+                await db.calendarEvents.put({
+                    id: event.googleEventId,
+                    appointmentId,
+                    googleEventId: event.googleEventId,
+                    calendarId: config.calendarId,
+                    lastSyncedAt: new Date(),
+                });
+                restored += 1;
+            }
+
+            window.localStorage.setItem(doneKey, String(Date.now()));
+            if (restored > 0) {
+                console.info(`Restored ${restored} past visits from Google Calendar`);
+                window.dispatchEvent(new Event(APPOINTMENTS_SYNCED_EVENT));
+            }
+        } catch (err) {
+            console.error("Restoring past visits failed:", err);
+        }
+    }, [config?.calendarId]);
+
     const backfillLocalAppointmentsToCalendar = useCallback(async () => {
         if (!config?.calendarId || !isSignedIn()) return;
         if (!shouldRunAppointmentBackfill(config.calendarId)) return;
@@ -460,11 +456,7 @@ export function useSync(config: SyncConfig | null) {
         calendarSyncLockRef.current = true;
 
         try {
-            const now = new Date();
-            const timeMin = new Date(now);
-            timeMin.setDate(timeMin.getDate() - CALENDAR_LOOKBACK_DAYS);
-            const timeMax = new Date(now);
-            timeMax.setDate(timeMax.getDate() + CALENDAR_LOOKAHEAD_DAYS);
+            const { timeMin, timeMax } = getCalendarSyncWindow();
 
             const dateMin = toLocalIsoDate(timeMin);
             const dateMax = toLocalIsoDate(timeMax);
@@ -654,6 +646,7 @@ export function useSync(config: SyncConfig | null) {
                 await syncQuickNoteFromSheets();
                 await syncVisitTypesFromSheets();
                 await syncAppointmentsFromCalendar(pushedIds);
+                await restorePastVisitsFromCalendar();
             } finally {
                 useSyncStore.getState().endSync();
             }
@@ -740,6 +733,7 @@ export function useSync(config: SyncConfig | null) {
         syncQuickNoteFromSheets,
         syncVisitTypesFromSheets,
         syncAppointmentsFromCalendar,
+        restorePastVisitsFromCalendar,
         processQueue,
         refreshPendingCount,
     ]);
@@ -872,6 +866,109 @@ function getEntityId(item: SyncQueueItem): string {
 }
 
 /**
+ * The date range a calendar pull covers. It must start and end on whole days:
+ * the pull removes local visits (compared by date) that Google didn't return,
+ * so a mid-day start would drop that morning's visits as they turn 30 days old.
+ */
+function getCalendarSyncWindow(): { timeMin: Date; timeMax: Date } {
+    const timeMin = new Date();
+    timeMin.setDate(timeMin.getDate() - CALENDAR_LOOKBACK_DAYS);
+    timeMin.setHours(0, 0, 0, 0);
+    const timeMax = new Date();
+    timeMax.setDate(timeMax.getDate() + CALENDAR_LOOKAHEAD_DAYS);
+    timeMax.setHours(23, 59, 59, 999);
+    return { timeMin, timeMax };
+}
+
+/** Turn a Google Calendar event into the local appointment fields. */
+function buildAppointmentRecord(
+    event: CalendarSyncedEvent,
+    appointmentId: string,
+    patientId: string,
+    existing?: Appointment
+): Record<string, unknown> {
+    const metadata = event.privateMetadata ?? {};
+    const isPersonalEvent = metadata[CALENDAR_METADATA_KEYS.isPersonal] === "true";
+    const start = new Date(event.startDateTime);
+    const end = new Date(event.endDateTime);
+    const durationMinutes = Math.max(15, Math.round((end.getTime() - start.getTime()) / 60000));
+    const appointmentDate = toLocalIsoDate(start);
+    const appointmentStartTime = toLocalTime(start);
+    const status = parseAppointmentStatus(metadata[CALENDAR_METADATA_KEYS.status]);
+    const visitType = parseVisitType(metadata[CALENDAR_METADATA_KEYS.visitType]);
+
+    // Parse chipNotes from calendar metadata — supports both
+    // new JSON array format and old plain-string format.
+    const rawChipNote = metadata[CALENDAR_METADATA_KEYS.chipNote];
+    // An empty string means the note was deliberately cleared; an
+    // absent key means the event predates chip-note metadata, so
+    // local data still wins.
+    const chipNoteCleared = rawChipNote === "";
+    let chipNotes: string[] | undefined;
+    if (rawChipNote) {
+        try {
+            const parsed: unknown = JSON.parse(rawChipNote);
+            if (Array.isArray(parsed) && parsed.every((v): v is string => typeof v === "string")) {
+                chipNotes = parsed;
+            }
+        } catch {
+            // Legacy plain-string format
+            chipNotes = [rawChipNote];
+        }
+    }
+    // Fall back to existing local data
+    if (!chipNotes?.length && !chipNoteCleared) {
+        chipNotes = existing?.chipNotes ?? (existing?.chipNote ? [existing.chipNote] : undefined);
+    }
+
+    // Parse chipNoteColor from calendar metadata
+    const rawChipNoteColor = metadata[CALENDAR_METADATA_KEYS.chipNoteColor];
+    const chipNoteColorCleared = rawChipNoteColor === "";
+    const chipNoteColor = chipNoteColorCleared
+        ? undefined
+        : rawChipNoteColor || existing?.chipNoteColor || undefined;
+
+    const appointmentRecord: Record<string, unknown> = {
+        id: appointmentId,
+        patientId,
+        date: appointmentDate,
+        startTime: appointmentStartTime,
+        duration: Number.isFinite(durationMinutes) ? durationMinutes : 60,
+        status,
+        visitType,
+        syncStatus: "synced" as const,
+        calendarEventId: event.googleEventId,
+        notes: event.description,
+        createdAt: existing?.createdAt ?? new Date(),
+        updatedAt: new Date(),
+    };
+
+    // Only include chipNotes when they have values — passing
+    // undefined to Dexie's .update() deletes the property. When the
+    // remote explicitly cleared them, that deletion is what we want.
+    if (chipNotes?.length) {
+        appointmentRecord.chipNotes = chipNotes;
+    } else if (chipNoteCleared) {
+        appointmentRecord.chipNotes = undefined;
+        appointmentRecord.chipNote = undefined;
+    }
+    if (chipNoteColor) {
+        appointmentRecord.chipNoteColor = chipNoteColor;
+    } else if (chipNoteColorCleared) {
+        appointmentRecord.chipNoteColor = undefined;
+    }
+
+    if (isPersonalEvent) {
+        appointmentRecord.personalCategory = parsePersonalCategory(
+            metadata[CALENDAR_METADATA_KEYS.personalCategory]
+        );
+        appointmentRecord.title = metadata[CALENDAR_METADATA_KEYS.personalTitle] || event.summary || "";
+    }
+
+    return appointmentRecord;
+}
+
+/**
  * Process a single sync queue item.
  */
 async function processSyncItem(item: SyncQueueItem, config: SyncConfig): Promise<void> {
@@ -953,15 +1050,27 @@ async function processSyncItem(item: SyncQueueItem, config: SyncConfig): Promise
                         ? await db.calendarEvents.get(appointment.calendarEventId)
                         : undefined) ??
                     (await db.calendarEvents.where("appointmentId").equals(appointment.id).first());
+                let eventFound = Boolean(calEvent?.googleEventId);
                 if (calEvent?.googleEventId) {
-                    await updateCalendarEvent(
-                        config.calendarId,
-                        calEvent.googleEventId,
-                        appointment,
-                        patientName,
-                        address,
-                        patientPhone
-                    );
+                    try {
+                        await updateCalendarEvent(
+                            config.calendarId,
+                            calEvent.googleEventId,
+                            appointment,
+                            patientName,
+                            address,
+                            patientPhone
+                        );
+                    } catch (err) {
+                        // The event was made in a previously used calendar, so
+                        // it isn't in this one yet: create it here instead.
+                        const fromOtherCalendar = calEvent.calendarId !== config.calendarId;
+                        const notFound = err instanceof Error && err.message.includes("(404)");
+                        if (!fromOtherCalendar || !notFound) throw err;
+                        eventFound = false;
+                    }
+                }
+                if (calEvent?.googleEventId && eventFound) {
                     await db.appointments.update(appointment.id, {
                         syncStatus: "synced",
                         calendarEventId: calEvent.googleEventId,
@@ -975,7 +1084,7 @@ async function processSyncItem(item: SyncQueueItem, config: SyncConfig): Promise
                         lastSyncedAt: new Date(),
                     });
                 } else {
-                    // If event mapping is missing, recover by creating a new event.
+                    // If the event or its mapping is missing, recover by creating a new event.
                     const newEventId = await createCalendarEvent(
                         config.calendarId,
                         appointment,

@@ -193,7 +193,17 @@ function scheduleRefreshAttempt(delayMs: number): void {
 /**
  * Exchange refresh token cookie for a new access token via the server.
  */
-async function refreshViaServer(): Promise<string> {
+function refreshViaServer(): Promise<string> {
+    // Callers at the same moment share one request.
+    refreshInFlight ??= requestRefresh().finally(() => {
+        refreshInFlight = null;
+    });
+    return refreshInFlight;
+}
+
+let refreshInFlight: Promise<string> | null = null;
+
+async function requestRefresh(): Promise<string> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15_000);
     let resp: Response;
@@ -414,6 +424,17 @@ export async function getAccessToken(): Promise<string | null> {
     } catch {
         return null;
     }
+}
+
+/**
+ * Headers for this app's own /api endpoints, which only answer signed-in users.
+ */
+export async function getApiHeaders(): Promise<Record<string, string>> {
+    const token = isSignedIn() || canRestoreSession() ? await getAccessToken() : null;
+    if (!token) {
+        throw new Error("Sign in to Google to use this feature");
+    }
+    return { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
 }
 
 /**

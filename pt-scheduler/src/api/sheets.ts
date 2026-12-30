@@ -191,6 +191,13 @@ export async function fetchPatientSnapshotFromSheet(
         }
 
         const headers = rows[0];
+        // Without these columns every row parses as "no patient", which would
+        // look like the whole tab had been deleted.
+        if (findHeaderIndex(headers, ["id"]) < 0 || findHeaderIndex(headers, ["fullname", "name"]) < 0) {
+            throw new Error(
+                `The "${sheetTitle}" tab is missing its "id" or "fullName" column header. Patient sync is paused so no patients are removed. Restore the header row.`
+            );
+        }
         for (let i = 1; i < rows.length; i++) {
             const row = rows[i];
             const patient = parsePatientRow(headers, row, forcedStatus);

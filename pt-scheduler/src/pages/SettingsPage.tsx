@@ -330,11 +330,22 @@ export function SettingsPage() {
 
         try {
             const snapshot = await fetchPatientSnapshotFromSheet(nextSpreadsheetId);
-            const syncResult = await reconcilePatientsFromSheetSnapshot(
+            let syncResult = await reconcilePatientsFromSheetSnapshot(
                 nextSpreadsheetId,
                 snapshot.patients,
                 { keepStatuses: snapshot.missingStatuses }
             );
+            if (
+                syncResult.blockedDeletes > 0 &&
+                window.confirm(
+                    `${syncResult.blockedDeletes} patients are in the app but no longer in your Google Sheet. Remove them from the app too?\n\nChoose Cancel if the sheet was cleared or changed by mistake.`
+                )
+            ) {
+                syncResult = await reconcilePatientsFromSheetSnapshot(nextSpreadsheetId, snapshot.patients, {
+                    keepStatuses: snapshot.missingStatuses,
+                    allowMassDelete: true,
+                });
+            }
 
             await loadAll();
 

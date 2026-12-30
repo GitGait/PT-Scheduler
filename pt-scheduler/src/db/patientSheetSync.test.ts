@@ -49,4 +49,17 @@ describe("reconcilePatientsFromSheetSnapshot", () => {
         expect(result.deleted).toBe(1);
         expect(await db.patients.get("b")).toBeUndefined();
     });
+
+    it("holds back deletions when most of a tab vanishes, until confirmed", async () => {
+        const all = ["a", "b", "c", "d"].map((id) => makePatient(id, "active"));
+        await reconcilePatientsFromSheetSnapshot(sheetId, all);
+
+        const blocked = await reconcilePatientsFromSheetSnapshot(sheetId, []);
+        expect(blocked).toMatchObject({ deleted: 0, blockedDeletes: 4 });
+        expect(await db.patients.count()).toBe(4);
+
+        const confirmed = await reconcilePatientsFromSheetSnapshot(sheetId, [], { allowMassDelete: true });
+        expect(confirmed).toMatchObject({ deleted: 4, blockedDeletes: 0 });
+        expect(await db.patients.count()).toBe(0);
+    });
 });

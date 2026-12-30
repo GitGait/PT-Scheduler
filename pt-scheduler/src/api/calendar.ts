@@ -10,6 +10,8 @@ import { calendarEventListResponseSchema, parseWithSchema } from "../utils/valid
 import type { CalendarEventListItem } from "../utils/validation";
 
 const CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3";
+// Far more than a real calendar needs; stops a runaway loop.
+const MAX_EVENT_PAGES = 40;
 
 async function getCalendarErrorMessage(response: Response, fallback: string): Promise<string> {
     try {
@@ -247,20 +249,24 @@ export async function fetchCalendarEvents(
     url.searchParams.set("timeMin", timeMinIso);
     url.searchParams.set("timeMax", timeMaxIso);
 
-    const response = await fetchWithTimeout(url.toString(), {
-        headers: { Authorization: `Bearer ${token}` },
-    });
+    const items = [];
+    for (let page = 0; page < MAX_EVENT_PAGES; page++) {
+        const response = await fetchWithTimeout(url.toString(), {
+            headers: { Authorization: `Bearer ${token}` },
+        });
 
-    if (!response.ok) {
-        // Return empty events with error info for calendars we don't have access to
-        console.warn(`Failed to fetch events from calendar ${calendarId}: ${response.status}`);
-        return { events: [], error: `HTTP ${response.status}` };
+        if (!response.ok) {
+            // Return empty events with error info for calendars we don't have access to
+            console.warn(`Failed to fetch events from calendar ${calendarId}: ${response.status}`);
+            return { events: [], error: `HTTP ${response.status}` };
+        }
+
+        const data = await response.json();
+        items.push(...(data.items || []));
+        if (!data.nextPageToken) break;
+        url.searchParams.set("pageToken", data.nextPageToken);
     }
 
-    const data = await response.json();
-    const items = data.items || [];
-
-    // TODO: handle nextPageToken for >250 events
     const events = items
         .filter((item: { start?: { dateTime?: string; date?: string }; end?: { dateTime?: string; date?: string } }) =>
             Boolean(item.start?.dateTime || item.start?.date) && Boolean(item.end?.dateTime || item.end?.date)
@@ -277,7 +283,9 @@ export async function fetchCalendarEvents(
 }
 
 /**
- * List calendar events in a time range.
+ * List every calendar event in a time range, following Google's result pages.
+ * Throws rather than returning a partial list: sync removes local visits that
+ * are missing from this list, so a partial one would delete real visits.
  */
 export async function listCalendarEvents(
     calendarId: string,
@@ -298,20 +306,27 @@ export async function listCalendarEvents(
     url.searchParams.set("timeMin", timeMinIso);
     url.searchParams.set("timeMax", timeMaxIso);
 
-    const response = await fetchWithTimeout(url.toString(), {
-        headers: { Authorization: `Bearer ${token}` },
-    });
+    const items: CalendarEventListItem[] = [];
+    for (let page = 0; ; page++) {
+        if (page >= MAX_EVENT_PAGES) {
+            throw new Error("Calendar returned too many events to sync safely");
+        }
+        const response = await fetchWithTimeout(url.toString(), {
+            headers: { Authorization: `Bearer ${token}` },
+        });
 
-    if (!response.ok) {
-        const fallback = `Calendar API error (${response.status})`;
-        throw new Error(await getCalendarErrorMessage(response, fallback));
+        if (!response.ok) {
+            const fallback = `Calendar API error (${response.status})`;
+            throw new Error(await getCalendarErrorMessage(response, fallback));
+        }
+
+        const raw = await response.json();
+        const data = parseWithSchema(calendarEventListResponseSchema, raw, "Calendar events response");
+        items.push(...(data.items ?? []));
+        if (!data.nextPageToken) break;
+        url.searchParams.set("pageToken", data.nextPageToken);
     }
 
-    const raw = await response.json();
-    const data = parseWithSchema(calendarEventListResponseSchema, raw, "Calendar events response");
-    const items = data.items ?? [];
-
-    // TODO: handle nextPageToken for >2500 events
     return items
         .filter((item): item is CalendarEventListItem & { id: string } => Boolean(item.id))
         .filter((item) => Boolean(item.start?.dateTime) && Boolean(item.end?.dateTime))

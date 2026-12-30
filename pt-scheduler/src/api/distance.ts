@@ -1,3 +1,4 @@
+import { getApiHeaders } from "./auth";
 import type { DistanceMatrixResponse } from "../types";
 import { fetchJsonWithTimeout } from "./request";
 import { distanceMatrixResponseSchema, parseWithSchema } from "../utils/validation";
@@ -36,7 +37,7 @@ export async function getDistanceMatrix(
         "/api/distance-matrix",
         {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: await getApiHeaders(),
             body: JSON.stringify({ locations })
         },
         "Distance calculation failed",

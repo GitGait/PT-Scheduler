@@ -6,6 +6,8 @@ const SHEET_PATIENT_IDS_KEY_PREFIX = "ptScheduler.sheetPatientIds.";
 export interface PatientSheetSyncResult {
     upserted: number;
     deleted: number;
+    /** Deletions held back because too many patients vanished from the sheet at once. */
+    blockedDeletes: number;
 }
 
 /**
@@ -13,6 +15,8 @@ export interface PatientSheetSyncResult {
  * - Upserts all sheet patients locally.
  * - Deletes local patients that were previously tracked from this sheet but are now missing.
  * - Preserves IDs that still have unsynced local patient queue items.
+ * - Holds back deletions when most patients of one tab vanish at once, which
+ *   looks like a cleared or damaged sheet rather than real deletions.
  */
 export async function reconcilePatientsFromSheetSnapshot(
     spreadsheetId: string,
@@ -20,6 +24,8 @@ export async function reconcilePatientsFromSheetSnapshot(
     options?: {
         /** Don't delete local patients with these statuses (their tab was unreadable). */
         keepStatuses?: PatientStatus[];
+        /** The user confirmed that a large removal is intentional. */
+        allowMassDelete?: boolean;
     }
 ): Promise<PatientSheetSyncResult> {
     const keepStatuses = new Set(options?.keepStatuses ?? []);
@@ -58,17 +64,17 @@ export async function reconcilePatientsFromSheetSnapshot(
     );
     const previouslyTrackedIds = readTrackedSheetPatientIds(spreadsheetId);
 
-    let deleted = 0;
+    const toDelete: Patient[] = [];
+    const trackedPerTab = new Map<string, number>();
     for (const patientId of previouslyTrackedIds) {
-        if (currentSheetIds.has(patientId)) {
-            continue;
-        }
-        if (pendingPatientIds.has(patientId)) {
-            continue;
-        }
-
         const existing = await db.patients.get(patientId);
         if (!existing) {
+            continue;
+        }
+        const tab = getTabKey(existing.status);
+        trackedPerTab.set(tab, (trackedPerTab.get(tab) ?? 0) + 1);
+
+        if (currentSheetIds.has(patientId) || pendingPatientIds.has(patientId)) {
             continue;
         }
         if (keepStatuses.has(existing.status)) {
@@ -76,7 +82,23 @@ export async function reconcilePatientsFromSheetSnapshot(
             continue;
         }
 
-        await db.patients.delete(patientId);
+        toDelete.push(existing);
+    }
+
+    let deleted = 0;
+    let blockedDeletes = 0;
+    for (const patient of toDelete) {
+        const tab = getTabKey(patient.status);
+        const missing = toDelete.filter((p) => getTabKey(p.status) === tab).length;
+        const tracked = trackedPerTab.get(tab) ?? 0;
+        const looksDamaged =
+            (missing >= 3 && missing * 2 > tracked) || (missing === 2 && tracked === 2);
+        if (looksDamaged && !options?.allowMassDelete) {
+            blockedDeletes += 1;
+            currentSheetIds.add(patient.id); // keep tracking so a later sync can still remove it
+            continue;
+        }
+        await db.patients.delete(patient.id);
         deleted += 1;
     }
 
@@ -84,7 +106,13 @@ export async function reconcilePatientsFromSheetSnapshot(
     return {
         upserted: upsertedCount,
         deleted,
+        blockedDeletes,
     };
+}
+
+/** Which sheet tab a patient with this status lives in. */
+function getTabKey(status: PatientStatus): string {
+    return status === "discharged" || status === "for-other-pt" ? status : "current";
 }
 
 function readTrackedSheetPatientIds(spreadsheetId: string): Set<string> {
